@@ -54,4 +54,3 @@ pub fn crc32_f32(data: &[f32]) -> u32 {
 }
 
 pub mod review_groups;
-pub mod views;

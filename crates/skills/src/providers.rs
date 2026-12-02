@@ -259,19 +259,16 @@ impl Sys {
 
     /// JS: getSkillsVersion(root, scope)
     pub fn get_skills_version(&self, root: &str, scope: Option<Scope>) -> Option<String> {
-        PROVIDER_DIRS.iter().find_map(|d| self.provider_skills_version(root, d, scope))
-    }
-
-    /// The version of the impeccable skill in one provider's skills dir.
-    pub fn provider_skills_version(&self, root: &str, provider: &str, scope: Option<Scope>) -> Option<String> {
-        for skills_dir in self.provider_skills_dir_candidates(root, provider, scope) {
-            let skill_md = jsp::join(&[&skills_dir, "impeccable", "SKILL.md"]);
-            if !util::exists(&skill_md) {
-                continue;
-            }
-            let Ok(content) = util::read_text(&skill_md) else { continue };
-            if let Some(v) = extract_version(&content) {
-                return Some(v);
+        for d in PROVIDER_DIRS {
+            for skills_dir in self.provider_skills_dir_candidates(root, d, scope) {
+                let skill_md = jsp::join(&[&skills_dir, "impeccable", "SKILL.md"]);
+                if !util::exists(&skill_md) {
+                    continue;
+                }
+                let Ok(content) = util::read_text(&skill_md) else { continue };
+                if let Some(v) = extract_version(&content) {
+                    return Some(v);
+                }
             }
         }
         None
@@ -292,11 +289,10 @@ impl Sys {
         None
     }
 
-    /// JS: migrateUnprefixImpeccable(root, scope), over `providers` only, so
-    /// a scoped update leaves the installs it excludes alone.
-    pub fn migrate_unprefix_impeccable(&self, root: &str, scope: Option<Scope>, providers: &[&str]) -> usize {
+    /// JS: migrateUnprefixImpeccable(root, scope)
+    pub fn migrate_unprefix_impeccable(&self, root: &str, scope: Option<Scope>) -> usize {
         let mut migrated = 0;
-        for d in providers {
+        for d in PROVIDER_DIRS {
             for skills_dir in self.existing_skills_dirs(root, d, scope) {
                 let Some(entries) = util::read_dir_names(&skills_dir) else { continue };
                 for name in entries {
@@ -467,14 +463,12 @@ impl Sys {
         DEFAULT_TARGETS.to_vec()
     }
 
-    /// JS: resolveUpdateTarget({projectRoot, home, explicitScope}). `only`
-    /// (`update --providers`) keeps just those providers' installs.
-    pub fn resolve_update_target(&self, project_root: &str, explicit_scope: Option<Scope>, only: Option<&[&'static str]>) -> Option<UpdateTarget> {
-        let keep = |found: Vec<&'static str>| -> Vec<&'static str> { found.into_iter().filter(|p| only.map_or(true, |o| o.contains(p))).collect() };
+    /// JS: resolveUpdateTarget({projectRoot, home, explicitScope})
+    pub fn resolve_update_target(&self, project_root: &str, explicit_scope: Option<Scope>) -> Option<UpdateTarget> {
         let home = self.home.clone();
         let home_rooted = self.is_home_dir(project_root);
         if home_rooted && explicit_scope.is_none() {
-            let providers = keep(self.find_installed_providers(&home, None));
+            let providers = self.find_installed_providers(&home, None);
             return if providers.is_empty() {
                 None
             } else {
@@ -487,9 +481,9 @@ impl Sys {
         let project_providers = if home_rooted {
             Vec::new()
         } else {
-            keep(self.find_impeccable_providers(project_root, Some(Scope::Project)))
+            self.find_impeccable_providers(project_root, Some(Scope::Project))
         };
-        let user_providers = keep(self.find_impeccable_providers(&home, Some(Scope::User)));
+        let user_providers = self.find_impeccable_providers(&home, Some(Scope::User));
         match explicit_scope {
             Some(Scope::User) => {
                 return if user_providers.is_empty() {

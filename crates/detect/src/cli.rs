@@ -1222,11 +1222,7 @@ fn detect_cli(
         return Ok(exit_code);
     }
     if json_mode {
-        // `[]` is a clean scan. A scan that did not run prints nothing, as
-        // text mode does, so stdout cannot read as zero findings (#1713).
-        if !ctx.had_operational_failure {
-            ctx.io.out("[]\n");
-        }
+        ctx.io.out("[]\n");
     } else if sarif_mode {
         emit_sarif(&mut ctx, &all, &scopes, no_advisory);
     } else if !github_mode && !quiet_mode {

@@ -26,8 +26,6 @@ pub mod setup;
 pub mod setup_status;
 mod sign_in_offer;
 pub use sign_in_offer::{offered_for as sign_in_offered_for, run_refresh as run_sign_in_offer_refresh, sign_in_offered, sign_in_offered_at_boot, NEVER_OFFER_SIGN_IN};
-mod next_step;
-pub use next_step::login_command;
 mod stale_grant;
 pub mod store;
 pub mod switches;
@@ -75,7 +73,7 @@ pub fn login(
         store.recorded_state().map(|s| s.generation).unwrap_or(0)
     };
     let meta = oauth::metadata(&client, &account)?;
-    let pending = oauth::start(&account, &meta, &login_command(env))?;
+    let pending = oauth::start(&account, &meta)?;
     open(&pending.url);
     // The browser waits on `callback` until the sign-in is saved; dropped on any
     // early return, it tells the browser the sign-in didn't finish.
@@ -84,7 +82,7 @@ pub fn login(
         .map_err(|e| e.to_string())?;
     let tokens = oauth::exchange(&client, &account, &meta.token_endpoint, &pending, &code)
         .map_err(|e| format!("the account service did not accept the sign-in: {e}"))?;
-    let (replaced, heir, login) = {
+    let (replaced, login) = {
         let lock = store.lock()?;
         // As recorded: a keychain sign-in this build can't use is still signed in, so
         // its refresh meanwhile isn't mistaken for a logout.
@@ -97,19 +95,13 @@ pub fn login(
         if signed_out_since {
             drop(lock);
             if let Some(endpoint) = &meta.revocation_endpoint {
-                let _ = oauth::revoke(&client, endpoint, &tokens.refresh_token, None);
+                let _ = oauth::revoke(&client, endpoint, &tokens.refresh_token);
             }
             return Err("you signed out while this sign-in was waiting".into());
         }
         let replaced = previous
             .as_ref()
             .and_then(|s| Some((s.revocation_endpoint.clone()?, store.secret(s)?)));
-        // The new sign-in's refresh token goes with the revoke only to the
-        // service that issued it, so the old grant's questions move to it.
-        let heir = replaced
-            .as_ref()
-            .filter(|(endpoint, _)| meta.revocation_endpoint.as_deref() == Some(endpoint.as_str()))
-            .map(|_| tokens.refresh_token.clone());
         let generation = previous.as_ref().map(|s| s.generation).unwrap_or(0) + 1;
         // A new sign-in may be another person: their taste is never the last one's.
         store.clear_taste(&lock);
@@ -139,13 +131,12 @@ pub fn login(
         // once the new sign-in is saved: a failed save leaves the previous
         // sign-in current, with its Pro state intact. Still under the lock.
         pro::reset_holding(&lock, &account);
-        (replaced, heir, generation)
+        (replaced, generation)
     };
     callback.signed_in();
-    // The grant this sign-in replaced is ended at the service too, and hands
-    // its questions to this one (REN-2610): an answer still reaches the agent.
+    // The grant this sign-in replaced is ended at the service too.
     if let Some((endpoint, old)) = replaced {
-        let _ = oauth::revoke(&client, &endpoint, &old.refresh_token, heir.as_deref());
+        let _ = oauth::revoke(&client, &endpoint, &old.refresh_token);
     }
     let entitlement = Session::load(&account).and_then(|mut s| session::entitlement(&mut s));
     Ok(LoggedIn {
@@ -177,7 +168,7 @@ pub fn logout(env: &HashMap<String, String>) -> Result<Option<Account>, String> 
         (was, revoke)
     };
     if let Some((endpoint, refresh_token)) = revoke {
-        let _ = oauth::revoke(&http::Client::new(&account), &endpoint, &refresh_token, None);
+        let _ = oauth::revoke(&http::Client::new(&account), &endpoint, &refresh_token);
     }
     Ok(was.then_some(account))
 }
@@ -320,7 +311,7 @@ fn sign_in(io: &mut Io, no_browser: bool, skip: Skip) -> LoginOutcome {
                 LoginOutcome::SignedIn(done.account)
             }
             Err(e) => {
-                finish(io, waiting.take(), &sign_in_failed(&env, &e), false);
+                finish(io, waiting.take(), &format!("Sign-in failed: {e}"), false);
                 LoginOutcome::Failed
             }
         };
@@ -332,15 +323,10 @@ fn sign_in(io: &mut Io, no_browser: bool, skip: Skip) -> LoginOutcome {
             LoginOutcome::SignedIn(done.account)
         }
         Err(e) => {
-            io.err(&format!("{}\n", sign_in_failed(&env, &e)));
+            io.err(&format!("Sign-in failed: {e}.\n"));
             LoginOutcome::Failed
         }
     }
-}
-
-/// A failed sign-in, ending with the command that tries again.
-pub(crate) fn sign_in_failed(env: &HashMap<String, String>, e: &str) -> String {
-    format!("Sign-in failed: {}. {}", e.trim_end_matches('.'), next_step::run_login(env))
 }
 
 /// What a fresh sign-in's plan includes, said after it: Pro rules refreshed, or the plan.
@@ -513,11 +499,11 @@ pub fn run_whoami(args: &[String], io: &mut Io) -> i32 {
             1
         }
         Err(SessionError::NotSignedIn) => {
-            io.err(&format!("Not signed in. {}\n", next_step::run_login(&io.env)));
+            io.err("Not signed in. Run `npx impeccable login`.\n");
             1
         }
         Err(SessionError::Expired) => {
-            io.err(&format!("Your sign-in expired. {}\n", next_step::run_login(&io.env)));
+            io.err("Your sign-in expired. Run `npx impeccable login`.\n");
             1
         }
         Err(e) => {

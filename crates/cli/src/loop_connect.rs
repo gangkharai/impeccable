@@ -703,11 +703,10 @@ fn signed_in(io: &Io) -> bool {
 /// The sign-in step to name: signed out, and only while the service offers sign-in.
 fn sign_in(io: &Io) -> Option<String> {
     let account = target().account;
-    let login = impeccable_account::login_command(&io.env);
     (!signed_in(io) && impeccable_account::sign_in_offered_for(&target_env(io), &io.cwd)).then(|| if account == ACCOUNTS[0] {
-        format!("run `{login}`.")
+        "run impeccable login.".into()
     } else {
-        format!("run `{ACCOUNT_VAR}={account} {login}`.")
+        format!("run {ACCOUNT_VAR}={account} impeccable login.")
     })
 }
 
