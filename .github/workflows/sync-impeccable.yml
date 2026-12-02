@@ -1,0 +1,41 @@
+# Keeps this copy at Impeccable's newest skill release (pbakaus/impeccable, tags skill-v*).
+# Each run replaces every file with that release's files and keeps only what is Gangkhar's: hub-share.json (the
+# skill shared with Gangkhar developers through Gangkhar Team), GANGKHAR.md, UPSTREAM_RELEASE and .github/workflows/
+# (this job; Impeccable's own workflows stay at the version first copied and are switched off). A release is taken
+# whole, never work in progress, and no history is merged, so a run never conflicts.
+name: Sync Impeccable release
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: sync-impeccable
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Take the newest release
+        run: |
+          set -eu
+          git fetch --no-tags --depth=1 https://github.com/pbakaus/impeccable.git 'refs/tags/skill-v*:refs/tags/skill-v*'
+          tag=$(git tag -l 'skill-v*' --sort=-v:refname | head -1)
+          [ -n "$tag" ] || { echo "No skill release found upstream"; exit 1; }
+          if [ "$(cat UPSTREAM_RELEASE 2>/dev/null || true)" = "$tag" ]; then echo "Already at $tag"; exit 0; fi
+          git rm -r -q .
+          git checkout "$tag" -- .
+          git rm -r -q --cached .github/workflows 2>/dev/null || true
+          rm -rf .github/workflows
+          git checkout HEAD -- hub-share.json GANGKHAR.md .github/workflows
+          echo "$tag" > UPSTREAM_RELEASE
+          git add -A
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -q -m "Impeccable $tag"
+          git push origin HEAD:main
+          echo "Now at $tag"
