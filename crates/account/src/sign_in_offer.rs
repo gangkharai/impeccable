@@ -1,7 +1,8 @@
-//! Whether the CLI may offer sign-in at all. Before launch nothing published may
+//! Whether the CLI may name sign-in and Pro at all. Before launch nothing published may
 //! invite anyone to sign in, so the account service says when it's open: the
-//! boolean `impeccable_sign_in_offered` in its OAuth metadata. Missing, offline or
-//! any error reads as closed.
+//! boolean `impeccable_sign_in_open` in its OAuth metadata. Missing, offline or
+//! any error reads as closed. (`impeccable_sign_in_offered`, which 4.13.4 and before
+//! read to pitch Pro at install, stays false for good: REN-3177.)
 
 use crate::config::Account;
 use crate::http::Client;
@@ -13,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Kill switch: true never offers sign-in, whatever the service says.
 pub const NEVER_OFFER_SIGN_IN: bool = false;
 
-const FIELD: &str = "impeccable_sign_in_offered";
+const FIELD: &str = "impeccable_sign_in_open";
 /// A read is kept a day; a failed one an hour, so a brief outage doesn't hide the offer all day.
 const KEEP: u64 = 86_400;
 const KEEP_FAILED: u64 = 3_600;
@@ -50,6 +51,12 @@ fn refresh_within(account: Account, limit: Duration) -> bool {
         keep(&dir, false, now() + KEEP_FAILED);
         false
     })
+}
+
+/// The day's answer from the file alone, for `--help`: no network and no refresh started.
+/// Missing, stale or unreadable reads as closed.
+pub fn sign_in_offered_cached(io: &Io) -> bool {
+    !NEVER_OFFER_SIGN_IN && open(&io.env).and_then(|account| cached(&account)).is_some_and(|(offered, fresh)| offered && fresh)
 }
 
 /// For `context`, which boots every skill run and so spends no network time: the
@@ -99,7 +106,7 @@ fn now() -> u64 {
 
 /// The kept answer and whether it is still current.
 fn cached(account: &Account) -> Option<(bool, bool)> {
-    let s = std::fs::read_to_string(account.dir().join("sign-in-offered")).ok()?;
+    let s = std::fs::read_to_string(account.dir().join("sign-in-open")).ok()?;
     let (offered, until) = s.trim().split_once(' ')?;
     Some((offered == "1", now() < until.parse::<u64>().ok()?))
 }
@@ -119,7 +126,7 @@ fn refresh(account: &Account) -> bool {
 fn keep(dir: &Path, offered: bool, until: u64) {
     if crate::store::private_dir(dir).is_ok() {
         let line = format!("{} {until}\n", u8::from(offered));
-        let _ = crate::store::write_private(&dir.join("sign-in-offered"), line.as_bytes());
+        let _ = crate::store::write_private(&dir.join("sign-in-open"), line.as_bytes());
     }
 }
 
@@ -128,7 +135,7 @@ fn spawn_refresh(account: &Account) {
     if crate::store::private_dir(&account.dir()).is_err() {
         return;
     }
-    if !claim(&account.dir(), now() / REFRESH_SPACING) {
+    if !claim(&account.dir(), "sign-in-open", now() / REFRESH_SPACING) {
         return;
     }
     let mut cmd = std::process::Command::new(me);
@@ -140,16 +147,20 @@ fn spawn_refresh(account: &Account) {
     let _ = cmd.spawn();
 }
 
-/// Creating this minute's marker is the claim, so boots at once start one refresh.
-/// Earlier minutes' markers go; a later minute's stays.
-fn claim(dir: &Path, minute: u64) -> bool {
-    let current = dir.join(format!("sign-in-offered.started-{minute}"));
+/// Boots that find a kept answer stale within this long of a started refresh start no other.
+pub(crate) const REFRESH_SPACING_SECS: u64 = REFRESH_SPACING;
+
+/// Creating this minute's marker is the claim, so boots at once start one refresh of the
+/// file `name`. Earlier minutes' markers go; a later minute's stays.
+pub(crate) fn claim(dir: &Path, name: &str, minute: u64) -> bool {
+    let prefix = format!("{name}.started-");
+    let current = dir.join(format!("{prefix}{minute}"));
     if std::fs::OpenOptions::new().write(true).create_new(true).open(&current).is_err() {
         return false;
     }
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let started = name.to_str().and_then(|n| n.strip_prefix("sign-in-offered.started-"));
+        let started = name.to_str().and_then(|n| n.strip_prefix(prefix.as_str()));
         // Only earlier minutes: a boot that read the clock just before a minute turned
         // must not delete the next minute's claim.
         if started.and_then(|m| m.parse::<u64>().ok()).is_some_and(|m| m < minute) {
@@ -168,13 +179,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sign-in-offer-claim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(claim(&dir, 10));
+        let claim = |minute| claim(&dir, "sign-in-open", minute);
+        assert!(claim(10));
         // A boot that read the clock in minute 9 claims after minute 10's boot did.
-        assert!(claim(&dir, 9));
-        assert!(!claim(&dir, 10), "minute 10 already has its refresh");
-        assert!(claim(&dir, 11));
-        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(left, ["sign-in-offered.started-11"]);
+        assert!(claim(9));
+        assert!(!claim(10), "minute 10 already has its refresh");
+        assert!(claim(11));
+        // Another file's refresh is claimed apart, and leaves this one's marker alone.
+        assert!(super::claim(&dir, "plan", 11));
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["plan.started-11", "sign-in-open.started-11"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

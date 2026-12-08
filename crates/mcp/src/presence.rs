@@ -15,12 +15,17 @@ use std::path::{Path, PathBuf};
 const HARNESSES: &[(&str, &str)] = &[
     ("claude", "claude-code"),
     ("codex", "codex"),
+    ("copilot", "copilot"),
     ("pi", "pi"),
     ("cursor-agent", "cursor"),
     ("antigravity", "antigravity"),
     ("gemini", "gemini-cli"),
     ("opencode", "opencode"),
 ];
+/// The harnesses presence can see running, as (executable, harness): for `impeccable harnesses --catalog` (REN-3043).
+pub fn harnesses_seen() -> &'static [(&'static str, &'static str)] {
+    HARNESSES
+}
 /// Programs between a harness and its MCP server (`npx impeccable mcp`, a shell): skipped to find the harness.
 const LAUNCHERS: &[&str] = &["node", "npm", "npx", "sh", "bash", "zsh", "dash", "impeccable", "env", "bun", "bunx"];
 
@@ -69,6 +74,11 @@ fn base(arg: &str) -> &str {
     arg.rsplit(['/', '\\']).next().unwrap_or(arg)
 }
 
+/// The harness a process is (presence's names), for the inbox claim.
+pub fn harness_name(p: &Proc) -> Option<&'static str> {
+    harness_of(p)
+}
+
 /// The harness a process is, from its program or (for `node <script>`) its script.
 fn harness_of(p: &Proc) -> Option<&'static str> {
     let program = base(p.args.first()?);
@@ -90,7 +100,7 @@ pub fn harness_process(procs: &HashMap<u32, Proc>, pid: u32) -> Option<&Proc> {
 
 /// The session's name as the harness was started with it (Claude Code's `--name` / `-n`).
 /// `ps` gives the arguments split at spaces, so a quoted name reads as the words up to the next option.
-fn session_name(p: &Proc) -> Option<String> {
+pub fn session_name(p: &Proc) -> Option<String> {
     let at = p.args.iter().position(|a| a == "--name" || a == "-n")?;
     let words: Vec<&str> = p.args[at + 1..].iter().map(String::as_str).take_while(|w| !w.starts_with('-')).collect();
     clean(&words.join(" "))
@@ -253,6 +263,17 @@ pub fn agents(dir: Option<&Path>, procs: impl FnOnce() -> HashMap<u32, Proc>) ->
     out
 }
 
+/// The key `agents running` lists for the session whose harness process is `harness`: its connected MCP's
+/// `pid@start` when one is, else the harness's own. `None` when that harness isn't running. A designer
+/// registers with it so Loop ties the designer to the session it matched for a page (REN-2916).
+pub fn key_for_harness(env: &HashMap<String, String>, harness: u32) -> Option<String> {
+    key_in(&agents(dir(env).as_deref(), snapshot), harness)
+}
+
+fn key_in(listed: &[Value], harness: u32) -> Option<String> {
+    listed.iter().find(|a| a["parent"]["pid"].as_u64() == Some(u64::from(harness))).and_then(|a| a["key"].as_str().map(str::to_string))
+}
+
 /// `impeccable agents running [--json] [--url <local page>]`. With `--url`, the sessions working on that page and the
 /// one it belongs to ([`crate::page_agent`]).
 pub fn run(args: &[String], io: &mut Io) -> i32 {
@@ -330,6 +351,11 @@ mod tests {
         std::fs::write(dir.join("400.json"), record(400, "Sun Nov 15 08:00:00 2026", Value::Null).to_string()).unwrap();
 
         let list = agents(Some(&dir), || procs.clone());
+        // A designer under harness 100 registers as its connected session's key; one under the unconnected
+        // codex as that harness's own; an unknown harness as none (REN-2916).
+        assert_eq!(key_in(&list, 100).as_deref(), Some("201@Mon Nov 16 09:00:06 2026"));
+        assert_eq!(key_in(&list, 300).as_deref(), Some("300@Mon Nov 16 10:00:00 2026"));
+        assert_eq!(key_in(&list, 77), None);
         let shown: Vec<(String, bool)> = list.iter().map(|a| (a["name"].as_str().unwrap().to_string(), a["connected"] == true)).collect();
         assert_eq!(shown, [("t1jp".to_string(), true), ("codex".to_string(), false)]);
         assert!(!dir.join("999.json").exists() && !dir.join("400.json").exists() && dir.join("201.json").exists());

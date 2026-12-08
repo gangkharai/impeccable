@@ -680,8 +680,6 @@ pub enum Decision {
 }
 
 pub const WHY_NOT_READY: &str = "Pro rules aren't ready yet; using the open rules.";
-/// Where a person without Pro can see the plans: the one live pricing page (launch CTA audit, 11 Nov 2026).
-pub const PRICING: &str = "See impeccable.style/pricing";
 pub const WHY_NOT_ENTITLED: &str =
     "Pro rules are off: this account doesn't include them. See impeccable.style/pricing";
 pub const WHY_EXPIRED: &str =
@@ -695,7 +693,7 @@ const MACHINE_OUTPUT: &[&str] = &["--json", "-json", "--github", "--quiet"];
 
 /// Whether this scan prints `why`. An account without Pro hears nothing about
 /// it while Pro isn't on sale (Paul, 17 Nov, replacing REN-1553 decision 1).
-/// The expired-access line (offline past the lease) is an expected state too:
+/// The expired-access and not-ready lines are expected states too:
 /// never from the edit hooks or when the output is for a program (captain,
 /// 10 Nov). The other lines say something is wrong, so they always print.
 fn say(why: &str, args: &[String]) -> bool {
@@ -705,7 +703,9 @@ fn say(why: &str, args: &[String]) -> bool {
     if why == WHY_NOT_ENTITLED {
         return false;
     }
-    if why != WHY_EXPIRED {
+    // Not ready (no Pro build for this engine yet) is expected too, and a session hook's
+    // output reaches the agent (Codex reads SessionStart's stderr): quiet the same way (REN-3045).
+    if why != WHY_EXPIRED && why != WHY_NOT_READY {
         return true;
     }
     let hook = matches!(args.first().map(String::as_str), Some("hook" | "hook-before-edit"));
@@ -929,6 +929,15 @@ pub fn run_refresh(_args: &[String], io: &mut Io) -> i32 {
     i32::from(!matches!(outcome, Refreshed::Ready { .. }))
 }
 
+/// After a sign-in: one plain line. Why the rules aren't ready is the refresh command's to say,
+/// never the sign-in's (Paul's walk, REN-3139: "not_found (HTTP 404)" in the welcome).
+pub fn report_after_sign_in(io: &mut Io, outcome: &Refreshed) {
+    match outcome {
+        Refreshed::Ready { .. } | Refreshed::NotEntitled => report(io, outcome),
+        _ => io.err("Pro rules: not ready yet; scans use the open rules until they are.\n"),
+    }
+}
+
 pub fn report(io: &mut Io, outcome: &Refreshed) {
     match outcome {
         Refreshed::Ready { .. } => io.err("Pro rules: ready.\n"),
@@ -985,6 +994,11 @@ mod notice_tests {
         assert!(!say(WHY_EXPIRED, &args(&["hook-before-edit"])));
         assert!(!say(WHY_EXPIRED, &args(&["detect", "--json", "."])));
         assert!(say(WHY_EXPIRED, &args(&["detect", "."])));
+        // Catches (impeccable-lead's Codex walk of #1875): "Pro rules aren't ready yet" in every
+        // agent session, through the session hook. A scan a person runs still says it.
+        assert!(!say(WHY_NOT_READY, &args(&["hook"])));
+        assert!(!say(WHY_NOT_READY, &args(&["hook-before-edit"])));
+        assert!(say(WHY_NOT_READY, &args(&["detect", "."])));
         // Lines that say something is wrong are never held back.
         assert!(say(WHY_UNVERIFIED, &args(&["hook"])));
         assert!(say(WHY_UNVERIFIED, &args(&["detect", "--json", "."])));

@@ -35,7 +35,7 @@ system, it writes nothing and tells you how to merge.
   --print   Print the seed as JSON instead of writing it (its DESIGN.md is in
             design_md), to merge into the design system you have.
 
-Needs an Impeccable account (npx impeccable login). Some worlds need Pro.
+Part of Impeccable Pro and Team: `impeccable pro` says what they add.
 ";
 
 /// The seed's DESIGN.md carrying `world: "<id>"` in its frontmatter, the line
@@ -216,7 +216,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
             }
         },
         Err(e) => {
-            io.err(&failure(&id, &e));
+            io.err(&failure(&id, &e, &io.env));
             return 1;
         }
     };
@@ -373,22 +373,23 @@ fn css_color(v: &str) -> Option<(u8, u8, u8)> {
     Some((enc(lin[0]), enc(lin[1]), enc(lin[2])))
 }
 
-fn failure(id: &str, e: &SessionError) -> String {
+pub(crate) fn failure(id: &str, e: &SessionError, env: &std::collections::HashMap<String, String>) -> String {
+    let run = crate::next_step::run_login(env);
     use crate::http::ApiError;
     match e {
         SessionError::NotSignedIn => {
-            "Using a world needs your Impeccable account. Run npx impeccable login, then try again.\n".into()
+            format!("Using a world needs your Impeccable account. {run}\n")
         }
         SessionError::Expired | SessionError::Api(ApiError::Status { status: 401, .. }) => {
-            "Your sign-in expired. Run npx impeccable login, then try again.\n".into()
+            format!("Your sign-in expired. {run}\n")
         }
         SessionError::Api(ApiError::Status { status: 403, code })
             if code.as_deref() == Some("insufficient_scope") =>
         {
-            "Using a world needs a fresh sign-in. Run npx impeccable login, then try again.\n".into()
+            format!("Using a world needs a fresh sign-in. {run}\n")
         }
         SessionError::Api(ApiError::Status { status: 403, .. }) => {
-            format!("The world {id} needs Pro. {}\n", crate::pro::PRICING)
+            format!("The world {id} comes with Impeccable Pro and Team: `impeccable pro` says what they add.\n")
         }
         SessionError::Api(ApiError::Status { status: 404, .. }) => format!(
             "No world has the id {id}. Copy the id from the world in the Impeccable worlds catalog.\n"
@@ -572,7 +573,7 @@ impl Dir {
     }
 }
 
-/// Writes the sidecar, then DESIGN.md, each create-new inside a held
+/// Writes DESIGN.md, then the sidecar, each create-new inside a held
 /// directory handle, so a file that appeared since the check (or a symlink
 /// planted in its place, or a swapped `.impeccable`) is never followed or
 /// replaced. Whatever this run created is removed again when a later step
@@ -608,13 +609,16 @@ fn write(root: &Path, design_root: &Path, seed: &Seed) -> Result<(), WriteError>
         local_dir.as_ref().unwrap()
     };
     let dir = top.child(".impeccable")?;
-    dir.create("design.json", ".impeccable/design.json", |f| {
-        f.write_all(&sidecar_bytes)
-    })?;
-    if let Err(e) = design_dir.create("DESIGN.md", "DESIGN.md", |f| {
+    // DESIGN.md first: the boot's staleness check reads a DESIGN.md newer than
+    // its sidecar as edited since the sidecar was written, so a sidecar
+    // written first made every fresh seed report design-sidecar-stale.
+    design_dir.create("DESIGN.md", "DESIGN.md", |f| {
         f.write_all(seed.design_md.as_bytes())
+    })?;
+    if let Err(e) = dir.create("design.json", ".impeccable/design.json", |f| {
+        f.write_all(&sidecar_bytes)
     }) {
-        dir.remove("design.json");
+        design_dir.remove("DESIGN.md");
         return Err(e);
     }
     Ok(())
@@ -648,6 +652,20 @@ mod tests {
             std::fs::read_to_string(root.join("DESIGN.md")).unwrap(),
             "mine"
         );
+    }
+
+    #[test]
+    fn a_fresh_seed_is_never_read_as_a_stale_sidecar() {
+        // Catches (pristine-foundations, 7 Dec): the sidecar written before
+        // DESIGN.md, so the first boot after `impeccable world <id>` reported
+        // design-sidecar-stale and sent the person to doctor.
+        let root = std::env::temp_dir().join(format!("world-order-{}", crate::oauth::random_b64(9)));
+        std::fs::create_dir_all(&root).unwrap();
+        let seed = Seed { id: "kinpaku".into(), name: "Kinpaku".into(), design_md: "---\nworld: \"kinpaku\"\n---\n# K\n".into(), sidecar: serde_json::Map::new() };
+        assert!(write(&root, &root, &seed).is_ok());
+        let mtime = |p: &str| std::fs::metadata(root.join(p)).unwrap().modified().unwrap();
+        assert!(mtime(".impeccable/design.json") >= mtime("DESIGN.md"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

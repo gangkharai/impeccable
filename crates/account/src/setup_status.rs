@@ -9,10 +9,12 @@ use crate::{
 };
 use impeccable_common::Io;
 use serde_json::Value;
+/// What signing in brings, under signed-out `status` while sign-in is offered.
+
 
 const PATH: &str = "/cli/v1/setup";
 /// The project this folder is, sent in a header so no log carries it.
-const PROJECT_HEADER: &str = "Impeccable-Project";
+pub const PROJECT_HEADER: &str = "Impeccable-Project";
 /// Set when login's setup lines already named `impeccable loop connect`, so the
 /// CLI's own Loop sentence doesn't print the same command twice.
 static NAMED_LOOP_CONNECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -201,8 +203,10 @@ pub fn run_with(args: &[String], io: &mut Io, local: &dyn Fn(&Io) -> String) -> 
             return 1;
         }
         Err(SessionError::NotSignedIn | SessionError::Expired) => {
-            io.err("Not signed in. Run npx impeccable login.\n");
-            return 1;
+            // Not an error, and no pitch: Impeccable is whole without an account (REN-2886, REN-3177).
+            io.err("Not signed in. Detection and the skill work without an account.\n");
+            // --json promises the service's answer as it came; signed out there is none, so a script still sees a failure.
+            return i32::from(json);
         }
         Err(SessionError::Api(ApiError::Status { status: 404, .. })) => {
             io.err("Couldn't read your setup: this account service doesn't offer it yet.\n");

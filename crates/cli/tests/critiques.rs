@@ -6,6 +6,15 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+/// `env` without the loaded-runner knob, for a command that measures the real
+/// two-second upload budget: the knob lifts that budget (and git's deadline) so
+/// ordinary uploads land on a slow runner, which these commands must not see (REN-2190).
+fn real_budget(env: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut env = env.clone();
+    env.remove("IMPECCABLE_TEST_GIT_DEADLINE_MS");
+    env
+}
+
 fn impeccable(env: &HashMap<String, String>, cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_impeccable"));
     cmd.args(args)
@@ -181,7 +190,7 @@ fn gates_and_service_failures_preserve_the_saved_report() {
     }
     let gate = fake.hold("/cli/v1/critiques");
     let start = std::time::Instant::now();
-    let out = write(&env, root);
+    let out = write(&real_budget(&env), root);
     gate.open();
     assert!(out.status.success());
     assert!(start.elapsed() < std::time::Duration::from_secs(4));
@@ -504,7 +513,7 @@ fn expired_tokens_are_renewed_without_abandoning_rotation() {
     let before = fake.hits("/oauth/token");
     let gate = fake.hold("/oauth/token");
     let start = std::time::Instant::now();
-    assert!(write(&env, root).status.success());
+    assert!(write(&real_budget(&env), root).status.success());
     assert!(start.elapsed() < std::time::Duration::from_secs(4));
     let refreshed = fake.hits("/oauth/token") > before;
     gate.open();
@@ -540,7 +549,7 @@ fn quick_renewal_uploads_the_same_report_and_a_busy_lifecycle_lock_skips_it() {
     let held = store.lock_for(std::time::Duration::ZERO).unwrap();
     let before = fake.hits("/oauth/token");
     let start = std::time::Instant::now();
-    assert!(write(&env, root).status.success());
+    assert!(write(&real_budget(&env), root).status.success());
     assert!(start.elapsed() < std::time::Duration::from_secs(4));
     assert_eq!(fake.hits("/cli/v1/critiques"), 0);
     assert_eq!(fake.hits("/oauth/token"), before);
@@ -750,39 +759,18 @@ fn every_save_links_its_critique_and_the_first_on_a_sign_in_says_how_to_stop() {
     assert_eq!(said(&write(&env, root)), "Saved to Impeccable.");
 }
 
+// Catches (REN-3177): a free, signed-out critique save followed by a Pro or sign-in pitch, even with sign-in open.
 #[test]
-fn signed_out_saves_suggest_signing_in_once_a_day_per_project() {
+fn signed_out_saves_say_nothing_about_pro_or_signing_in() {
     let fake = Fake::start();
     let env = fake.env("critique-signed-out");
-    let root = Path::new(&env["IMPECCABLE_HOME"]);
-    std::fs::create_dir_all(root).unwrap();
-    std::fs::write(root.join("report.md"), "# Report\nCrowded header.").unwrap();
-    let nudge = "Keep this critique's history: npx impeccable login";
-    assert_eq!(said(&write(&env, root)), nudge);
-    assert_eq!(said(&write(&env, root)), "");
-    // Another project gets its own line the same day.
-    let other = root.join("other");
-    std::fs::create_dir_all(&other).unwrap();
-    std::fs::write(other.join("report.md"), "# Report\nCrowded header.").unwrap();
-    assert_eq!(said(&write(&env, &other)), nudge);
-    // Turned off, or in CI: nothing.
-    let mut ci = env.clone();
-    ci.insert("CI".into(), "1".into());
-    assert_eq!(said(&write(&ci, &other)), "");
-    assert_eq!(fake.hits("/cli/v1/critiques"), 0);
-}
-
-#[test]
-fn signed_out_saves_suggest_nothing_while_the_service_has_sign_in_closed() {
-    let fake = Fake::start();
-    fake.knobs.lock().unwrap().sign_in_closed = true;
-    let env = fake.env("critique-sign-in-closed");
     let root = Path::new(&env["IMPECCABLE_HOME"]);
     std::fs::create_dir_all(root).unwrap();
     std::fs::write(root.join("report.md"), "# Report\nCrowded header.").unwrap();
     let out = write(&env, root);
     assert!(out.status.success());
     assert_eq!(said(&out), "");
+    assert_eq!(fake.hits("/cli/v1/critiques"), 0);
 }
 
 const STALE_NOTICE: &str = "Saving to your Impeccable account needs a fresh sign-in. Run npx impeccable login to turn it on.\n";
