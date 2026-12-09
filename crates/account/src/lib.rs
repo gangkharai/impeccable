@@ -13,7 +13,7 @@ mod test_fake;
 pub mod config;
 pub mod critiques;
 mod design_read;
-pub mod health;
+pub mod design_sync;
 pub mod http;
 pub mod journeys;
 pub mod oauth;
@@ -21,6 +21,7 @@ pub mod plan_hint;
 pub mod plans;
 pub mod prototypes;
 pub mod receipt;
+pub mod repo;
 pub mod pro;
 pub mod session;
 pub mod setup;
@@ -121,7 +122,6 @@ pub fn login(
         // A new sign-in may be another person: their taste is never the last one's.
         store.clear_taste(&lock);
         let state = State {
-            foundations: tokens.foundations,
             taste: tokens.taste,
             scopes: tokens.scopes.unwrap_or_default(),
             schema: 1,
@@ -229,10 +229,9 @@ pub fn run_login(args: &[String], io: &mut Io) -> i32 {
     match sign_in(io, has_flag(args, "--no-browser"), skip) {
         LoginOutcome::Failed => 1,
         LoginOutcome::Already => 0,
-        LoginOutcome::SignedIn(account) => {
-            setup_status::after_login(io, &account);
-            0
-        }
+        // The setup lines come from the caller, after its follow-ups (MCP, first scan, Loop), so they
+        // count what those just connected and never name a step the next line performs.
+        LoginOutcome::SignedIn(_) => 0,
     }
 }
 
