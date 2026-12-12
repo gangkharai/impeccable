@@ -138,41 +138,99 @@ pub(crate) fn write_launcher(io: &Io) -> Result<()> {
     if !cfg!(unix) {
         return Ok(());
     }
-    let home = impeccable_account::config::impeccable_home(&io.env).ok_or("HOME is not set to an absolute path.")?;
-    let dir = home.join("bin");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let exe = keep_engine(&dir)?;
-    let script = launcher_script(&home, &exe, env!("CARGO_PKG_VERSION"));
-    let path = dir.join("mcp");
-    if fs::read_to_string(&path).is_ok_and(|s| s == script) {
-        return Ok(());
-    }
-    let tmp = dir.join(format!(".mcp.{}.tmp", std::process::id()));
-    fs::write(&tmp, &script).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bytes = fs::read(&exe).map_err(|e| e.to_string())?;
+    write_launcher_with_bytes(io, &bytes, env!("CARGO_PKG_VERSION"), false)
 }
 
-/// The running engine, copied to `<dir>/mcp-engine` unless that copy already has its bytes.
-fn keep_engine(dir: &Path) -> Result<PathBuf> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+/// Write `<IMPECCABLE_HOME>/bin/mcp-engine` and `bin/mcp` from in-memory bytes.
+/// Uses `create_new` + `O_NOFOLLOW` atomic writes. When `monotonic` is true,
+/// refuses to overwrite an existing `mcp-engine` or `mcp` launcher unless it
+/// strictly identifies as older than `version` (preserving existing copies when
+/// a probe fails or times out, and returning an error when refresh could not
+/// complete safely).
+pub(crate) fn write_launcher_with_bytes(
+    io: &Io,
+    bytes: &[u8],
+    version: &str,
+    monotonic: bool,
+) -> Result<()> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    let home = impeccable_account::config::impeccable_home(&io.env)
+        .ok_or("HOME is not set to an absolute path.")?;
+    let dir = home.join("bin");
+    if crate::engine_cleanup::has_symlink_ancestor(&home, &dir) {
+        return Err("refusing to write launcher through symlink".into());
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let current_ver = crate::engine_cleanup::parse_plain_semver(version);
     let kept = dir.join("mcp-engine");
-    let bytes = fs::read(&exe).map_err(|e| e.to_string())?;
+    if monotonic && fs::symlink_metadata(&kept).is_ok() {
+        let same_bytes = fs::read(&kept).is_ok_and(|b| b == bytes);
+        if !same_bytes {
+            let Some(cur) = current_ver.as_ref() else {
+                return Err("invalid current version".into());
+            };
+            match crate::engine_cleanup::probe_engine_version(&kept) {
+                Some(existing) if existing >= *cur => {}
+                Some(_) => {
+                    keep_engine_bytes(&dir, bytes)?;
+                }
+                None => {
+                    return Err("could not probe existing mcp-engine version; preserving it".into());
+                }
+            }
+        }
+    } else if !monotonic {
+        keep_engine_bytes(&dir, bytes)?;
+    }
+    let path = dir.join("mcp");
+    let script = launcher_script(&home, &kept, version);
+    if monotonic && fs::symlink_metadata(&path).is_ok() {
+        if fs::read_to_string(&path).is_ok_and(|s| s == script) {
+            return Ok(());
+        }
+        let Some(cur) = current_ver.as_ref() else {
+            return Err("invalid current version".into());
+        };
+        match read_launcher_connected_version(&path) {
+            Some(existing) if existing >= *cur => return Ok(()),
+            Some(_) => {}
+            None => {
+                return Err("could not read existing mcp launcher version; preserving it".into());
+            }
+        }
+    } else if fs::read_to_string(&path).is_ok_and(|s| s == script) {
+        return Ok(());
+    }
+    crate::engine_cleanup::write_atomic(&path, script.as_bytes(), 0o755)
+}
+
+fn read_launcher_connected_version(path: &Path) -> Option<semver::Version> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("connected_version='") {
+            if let Some(ver) = rest.strip_suffix('\'') {
+                return crate::engine_cleanup::parse_plain_semver(ver);
+            }
+        }
+    }
+    None
+}
+
+/// Copy in-memory engine bytes to `<dir>/mcp-engine` atomically (`create_new` + `O_NOFOLLOW`)
+/// unless already identical.
+fn keep_engine_bytes(dir: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let kept = dir.join("mcp-engine");
+    if fs::symlink_metadata(&kept).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("refusing to overwrite symlinked mcp-engine".into());
+    }
     if fs::read(&kept).is_ok_and(|b| b == bytes) {
         return Ok(kept);
     }
-    let tmp = dir.join(format!(".mcp-engine.{}.tmp", std::process::id()));
-    fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    }
-    fs::rename(&tmp, &kept).map_err(|e| e.to_string())?;
+    crate::engine_cleanup::write_atomic(&kept, bytes, 0o755)?;
     Ok(kept)
 }
 
@@ -308,7 +366,7 @@ struct AgentDescription {
 }
 
 #[derive(Clone, Copy)]
-enum McpFormat { Json { section: &'static str }, Toml }
+enum McpFormat { Json { section: &'static str, jsonc: bool }, Toml }
 #[derive(Clone, Copy)]
 enum Registration {
     // CLI-added servers stay on disconnect, with a manual removal command.
@@ -336,7 +394,7 @@ const AGENTS: &[AgentDescription] = &[
     AgentDescription {
         harness: "claude", label: "Claude Code", binary: "claude", bin_env: "IMPECCABLE_CLAUDE_BIN",
         root: ".claude", root_env: Some("CLAUDE_CONFIG_DIR"), root_env_suffix: None, mcp_file: ".claude.json", mcp_in_home: true, mcp_manual_file: None,
-        mcp_format: McpFormat::Json { section: "mcpServers" },
+        mcp_format: McpFormat::Json { section: "mcpServers", jsonc: false },
         registration: Registration::Cli { remove: &["mcp", "remove", "--scope", "user", "{name}"] },
         rule: "CLAUDE.md", rule_override: None, rule_existing_only: false, post_add: &[], follow_up: None,
         record: RecordLayout::Accounts, approve_tools: false, wake_gate: None,
@@ -368,7 +426,7 @@ const AGENTS: &[AgentDescription] = &[
     AgentDescription {
         harness: "cursor", label: "Grok Build", binary: "cursor-agent", bin_env: "IMPECCABLE_CURSOR_BIN",
         root: ".cursor", root_env: None, root_env_suffix: None, mcp_file: "mcp.json", mcp_in_home: false, mcp_manual_file: None,
-        mcp_format: McpFormat::Json { section: "mcpServers" }, registration: Registration::Journal,
+        mcp_format: McpFormat::Json { section: "mcpServers", jsonc: true }, registration: Registration::Journal,
         rule: "rules/impeccable.mdc", rule_override: None, rule_existing_only: false, post_add: &["mcp", "enable", "impeccable"], follow_up: None,
         record: RecordLayout::Global, approve_tools: true, wake_gate: Some(CURSOR_WAKE),
         plugin: None, hooks: &[
@@ -382,7 +440,7 @@ const AGENTS: &[AgentDescription] = &[
     AgentDescription {
         harness: "copilot", label: "GitHub Copilot CLI", binary: "copilot", bin_env: "IMPECCABLE_COPILOT_BIN",
         root: ".copilot", root_env: Some("COPILOT_HOME"), root_env_suffix: None, mcp_file: "mcp-config.json", mcp_in_home: false, mcp_manual_file: None,
-        mcp_format: McpFormat::Json { section: "mcpServers" }, registration: Registration::Journal,
+        mcp_format: McpFormat::Json { section: "mcpServers", jsonc: false }, registration: Registration::Journal,
         rule: "copilot-instructions.md", rule_override: None, rule_existing_only: false, post_add: &[],
         follow_up: Some("In each repo, answer \"Yes, and don't ask again\" for Impeccable's tools once; then Copilot wakes by itself."),
         record: RecordLayout::Global, approve_tools: false, wake_gate: Some(CLI_WAKE),
@@ -396,7 +454,7 @@ const AGENTS: &[AgentDescription] = &[
         harness: "opencode", label: "opencode", binary: "opencode", bin_env: "IMPECCABLE_OPENCODE_BIN",
         root: ".config/opencode", root_env: Some("XDG_CONFIG_HOME"), root_env_suffix: Some("opencode"),
         mcp_file: "opencode.json", mcp_in_home: false, mcp_manual_file: Some("opencode.jsonc"),
-        mcp_format: McpFormat::Json { section: "mcp" },
+        mcp_format: McpFormat::Json { section: "mcp", jsonc: true },
         registration: Registration::Journal,
         rule: "AGENTS.md", rule_override: None, rule_existing_only: false, post_add: &[], follow_up: None,
         record: RecordLayout::Global, approve_tools: false, wake_gate: Some(CLI_WAKE),
@@ -406,7 +464,7 @@ const AGENTS: &[AgentDescription] = &[
         harness: "antigravity", label: "Antigravity", binary: "agy", bin_env: "IMPECCABLE_ANTIGRAVITY_BIN",
         root: ".gemini", root_env: None, root_env_suffix: None,
         mcp_file: "config/mcp_config.json", mcp_in_home: false, mcp_manual_file: None,
-        mcp_format: McpFormat::Json { section: "mcpServers" },
+        mcp_format: McpFormat::Json { section: "mcpServers", jsonc: true },
         registration: Registration::Journal,
         rule: "GEMINI.md", rule_override: None, rule_existing_only: false, post_add: &[], follow_up: None,
         record: RecordLayout::Global, approve_tools: true, wake_gate: Some(ANTIGRAVITY_WAKE),
@@ -621,7 +679,7 @@ impl AgentDescription {
     }
 }
 
-fn label(harness: &str) -> &'static str {
+pub(crate) fn label(harness: &str) -> &'static str {
     description(harness).map_or("Agent", |a| a.label)
 }
 
@@ -1156,6 +1214,7 @@ pub(crate) fn status(io: &Io) -> Result<Value> {
             // An earlier entry of connect's own (the web server, or another account's) still
             // needs a connect, so Loop shows the agent as not connected until it runs.
             Entry::Ours(_) | Entry::Other(_) => "different",
+            Entry::Invalid { .. } => "invalid",
         }};
         // Hooks count only when the engine installed them for this very config folder and
         // every resource is still as written: a journal alone says nothing once a hook was
@@ -1292,10 +1351,26 @@ fn target_env(io: &Io) -> std::collections::HashMap<String, String> {
     env
 }
 
-/// Whether a session for Loop's account is stored, whatever sign-in offers.
+/// Whether a session for Loop's account is stored. For file-backed sign-ins,
+/// verifies the credentials file directly (never touching the OS keychain).
+/// For keychain-backed sign-ins, reads `state.json` alone so `loop status`
+/// never triggers a macOS Keychain prompt.
 fn signed_in(io: &Io) -> bool {
-    impeccable_account::config::Account::from_env(&target_env(io))
-        .is_ok_and(|a| impeccable_account::session::Session::load_quietly(&a).is_ok())
+    let Ok(account) = impeccable_account::config::Account::from_env(&target_env(io)) else {
+        return false;
+    };
+    let Ok(Some(state)) = impeccable_account::store::Store::new(&account).try_state() else {
+        return false;
+    };
+    if !state.signed_in {
+        return false;
+    }
+    match state.backend {
+        impeccable_account::store::Backend::File => {
+            impeccable_account::session::Session::load_quietly(&account).is_ok()
+        }
+        impeccable_account::store::Backend::Keychain => true,
+    }
 }
 
 /// The sign-in step to name: signed out, and only while the service offers sign-in.
@@ -1318,9 +1393,9 @@ fn manual_mcp(agent: &Agent) -> Option<String> {
 /// The local server, in place: added when absent, put in place of an earlier entry of connect's
 /// own, left alone when exact. True when this call wrote it. An entry of that name that isn't
 /// connect's is left alone and is an error.
-fn ensure_mcp(agent: &Agent) -> Result<bool> {
+fn ensure_mcp(agent: &Agent, mcp_only: bool) -> Result<bool> {
     if manual_mcp(agent).is_some() { return Ok(false); }
-    let prior = match replaceable(agent)? {
+    let prior = match replaceable(agent, mcp_only)? {
         Some(prior) => prior,
         None => {
             if matches!(agent.description.registration, Registration::Journal) { post_add(agent)?; }
@@ -1332,6 +1407,13 @@ fn ensure_mcp(agent: &Agent) -> Result<bool> {
         run_spec("apply", &journal_spec(agent)).map_err(|(_, m)| m)?;
         post_add(agent)?;
         return Ok(true);
+    }
+    // A 0-byte or whitespace-only JSON config (e.g. ~/.claude.json) can make the
+    // agent's own CLI fail to parse it; seed `{}` only when the file holds nothing.
+    if matches!(agent.description.mcp_format, McpFormat::Json { .. })
+        && fs::read(&agent.mcp_file).is_ok_and(|b| impeccable_common::jsonc::is_blank_bytes(&b))
+    {
+        write_through(&agent.mcp_file, b"{}\n")?;
     }
     // Codex keeps connect's tool approval in the server's own table, which `mcp remove` takes
     // with it: it goes back on whatever entry stands afterwards, or the engine's journal no
@@ -1346,7 +1428,9 @@ fn ensure_mcp(agent: &Agent) -> Result<bool> {
     let failure = match read_entry(agent) {
         Entry::Exact => return Ok(true),
         Entry::Absent => ran.err().unwrap_or_else(|| "the agent didn't add the MCP server".into()),
-        Entry::Ours(_) | Entry::Other(_) => format!("the MCP server the agent wrote isn't as expected; check {}", agent.mcp_file.display()),
+        Entry::Ours(_) | Entry::Other(_) | Entry::Invalid { .. } => {
+            format!("the MCP server the agent wrote isn't as expected; check {}", agent.mcp_file.display())
+        }
     };
     // The entry it replaced goes back, so a failed connect leaves the agent as it was.
     if let Some(prior) = prior {
@@ -1396,8 +1480,9 @@ fn remove_args(agent: &Agent) -> &'static [&'static str] {
 
 /// What `ensure_mcp` would replace: None when the entry is already exact, Some(None) when there
 /// is none, Some(Some(entry)) for an earlier entry of connect's own. Anything else under the
-/// name is the person's, and an error.
-fn replaceable(agent: &Agent) -> Result<Option<Option<Value>>> {
+/// name is the person's, and an error. A broken or unreadable config file is never overwritten
+/// and gets its own plain line naming the file, what's wrong, and one recovery command.
+fn replaceable(agent: &Agent, mcp_only: bool) -> Result<Option<Option<Value>>> {
     match read_entry(agent) {
         Entry::Exact => Ok(None),
         Entry::Absent => Ok(Some(None)),
@@ -1406,6 +1491,60 @@ fn replaceable(agent: &Agent) -> Result<Option<Option<Value>>> {
             "{} already has an MCP server called {MCP_NAME} that isn't Impeccable's ({why}); it was left alone. Remove or rename it, then connect again.",
             agent.mcp_file.display()
         )),
+        Entry::Invalid { why, recoverable_by_backup } => {
+            let reconnect = if mcp_only {
+                format!("impeccable loop connect --mcp-only --agent {}", agent.harness)
+            } else {
+                format!("impeccable loop connect --agent {}", agent.harness)
+            };
+            if recoverable_by_backup {
+                let cmd = backup_and_reconnect_command(&agent.mcp_file, &reconnect);
+                Err(format!(
+                    "{} {why}, so it was left alone. To keep a backup and connect: {cmd}",
+                    agent.mcp_file.display()
+                ))
+            } else {
+                Err(format!(
+                    "{} {why}, so it was left alone. Fix its permissions, then run: {reconnect}",
+                    agent.mcp_file.display()
+                ))
+            }
+        }
+    }
+}
+
+fn backup_and_reconnect_command(path: &Path, reconnect: &str) -> String {
+    let raw = path.display().to_string();
+    let bak = non_clobbering_backup_path(&raw);
+    if cfg!(windows) {
+        format!("move \"{raw}\" \"{bak}\" && {reconnect}")
+    } else {
+        format!("mv {} {} && {reconnect}", shell_arg(&raw), shell_arg(&bak))
+    }
+}
+
+fn non_clobbering_backup_path(raw: &str) -> String {
+    let first = format!("{raw}.bak");
+    if !Path::new(&first).exists() {
+        return first;
+    }
+    for n in 1..=999 {
+        let next = format!("{raw}.bak.{n}");
+        if !Path::new(&next).exists() {
+            return next;
+        }
+    }
+    first
+}
+
+fn shell_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~' | b':'))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
     }
 }
 
@@ -1434,7 +1573,7 @@ pub(crate) fn connect_mcp(io: &Io, only: Option<&str>) -> (Result<String>, Value
                 rows.push(json!({ "agent": harness, "label": label, "result": "not_found" }));
                 continue;
             };
-            match ensure_mcp(&agent) {
+            match ensure_mcp(&agent, true) {
                 Ok(added) => {
                     connected += 1;
                     let manual = manual_mcp(&agent);
@@ -1516,9 +1655,9 @@ fn connect_one(io: &Io, agent: &Agent, helper: &Path, support: &Path) -> Result<
     }
     // CLI-owned servers precede the engine apply; journal-owned entries ride with the hooks.
     let added = match agent.description.registration {
-        Registration::Cli { .. } => ensure_mcp(agent)?,
+        Registration::Cli { .. } => ensure_mcp(agent, false)?,
         Registration::Journal => {
-            if manual_mcp(agent).is_none() { replaceable(agent)?; }
+            if manual_mcp(agent).is_none() { replaceable(agent, false)?; }
             fs::create_dir_all(agent.mcp_file.parent().unwrap_or(&agent.root)).map_err(|e| e.to_string())?;
             fs::create_dir_all(&agent.root).map_err(|e| e.to_string())?;
             false
@@ -1878,7 +2017,7 @@ fn mcp_stays(support: &Path, spec: &Spec) -> String {
         return String::new();
     }
     match recorded_target(support, &spec.harness, &spec.root) {
-        Some(agent) if !matches!(read_entry(&agent), Entry::Absent) => format!(
+        Some(agent) if matches!(read_entry(&agent), Entry::Exact | Entry::Ours(_) | Entry::Other(_)) => format!(
             "  Its {MCP_NAME} MCP server stays in {}. To remove it: {}\n",
             agent.mcp_file.display(),
             remove_command(&agent)
@@ -2096,8 +2235,13 @@ enum Entry {
     /// An earlier entry of connect's own (the web server, or the local one for another account
     /// or launcher), as read: connect replaces it.
     Ours(Value),
-    /// Something else under that name, or a file that can't be read as expected.
+    /// Something else under that name in a readable config file.
     Other(String),
+    /// The config file itself couldn't be read or parsed (never overwritten).
+    Invalid {
+        why: String,
+        recoverable_by_backup: bool,
+    },
 }
 
 /// The agent's global `impeccable` MCP entry, read from its own file (never through the
@@ -2106,14 +2250,63 @@ fn read_entry(agent: &Agent) -> Entry {
     let bytes = match fs::read(&agent.mcp_file) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Entry::Absent,
-        Err(e) => return Entry::Other(e.to_string()),
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let found = match agent.description.mcp_format {
-        McpFormat::Json { section } => {
-            let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                return Entry::Other("its file isn't valid JSON".into());
+        Err(e) => {
+            return Entry::Invalid {
+                why: format!("couldn't be read ({e})"),
+                recoverable_by_backup: false,
             };
+        }
+    };
+    if impeccable_common::jsonc::is_blank_bytes(&bytes) {
+        return Entry::Absent;
+    }
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return Entry::Invalid {
+            why: "isn't valid UTF-8".into(),
+            recoverable_by_backup: true,
+        };
+    };
+    let text = impeccable_common::jsonc::strip_bom(raw);
+    let found = match agent.description.mcp_format {
+        McpFormat::Json { section, jsonc } => {
+            let v = if jsonc {
+                let Ok((stripped, _)) = impeccable_common::jsonc::strip_jsonc(text) else {
+                    return Entry::Invalid {
+                        why: "isn't valid JSON".into(),
+                        recoverable_by_backup: true,
+                    };
+                };
+                if stripped.trim().is_empty() {
+                    return Entry::Absent;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&stripped) else {
+                    return Entry::Invalid {
+                        why: "isn't valid JSON".into(),
+                        recoverable_by_backup: true,
+                    };
+                };
+                v
+            } else {
+                let Ok(v) = serde_json::from_str::<Value>(text) else {
+                    return Entry::Invalid {
+                        why: "isn't valid JSON".into(),
+                        recoverable_by_backup: true,
+                    };
+                };
+                v
+            };
+            if !v.is_object() {
+                return Entry::Invalid {
+                    why: "isn't a JSON object".into(),
+                    recoverable_by_backup: true,
+                };
+            }
+            if v.get(section).is_some_and(|s| !s.is_object()) {
+                return Entry::Invalid {
+                    why: format!("{section} isn't a JSON object"),
+                    recoverable_by_backup: true,
+                };
+            }
             match v.get(section).and_then(|s| s.get(MCP_NAME)) {
                 None => return Entry::Absent,
                 Some(e) => e.clone(),
@@ -2121,8 +2314,17 @@ fn read_entry(agent: &Agent) -> Entry {
         }
         McpFormat::Toml => {
             let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
-                return Entry::Other("its file isn't valid TOML".into());
+                return Entry::Invalid {
+                    why: "isn't valid TOML".into(),
+                    recoverable_by_backup: true,
+                };
             };
+            if doc.get("mcp_servers").is_some_and(|s| !s.is_table_like()) {
+                return Entry::Invalid {
+                    why: "mcp_servers isn't a TOML table".into(),
+                    recoverable_by_backup: true,
+                };
+            }
             let Some(entry) = doc.get("mcp_servers").and_then(|s| s.get(MCP_NAME)) else {
                 return Entry::Absent;
             };
@@ -3999,5 +4201,66 @@ mod account_tests {
         );
         assert_eq!(ok_line, "Claude Code: MCP server added.\n");
         assert!(ok_row.get("loop").is_none(), "offered harness should not set loop=unsupported: {ok_row}");
+    }
+
+    #[test]
+    fn signed_in_reads_state_json_without_touching_keychain() {
+        let root = std::env::temp_dir().join(format!("impeccable-loop-signed-in-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let imp_home = root.join(".impeccable");
+        let account = impeccable_account::config::Account {
+            issuer: ACCOUNTS[0].into(),
+            home: imp_home.clone(),
+        };
+        let acc_dir = account.dir();
+        fs::create_dir_all(&acc_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&acc_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let state = serde_json::json!({
+            "taste": false,
+            "schema": 1,
+            "scopes": ["account:read"],
+            "issuer": ACCOUNTS[0],
+            "generation": 1,
+            "signed_in": true,
+            "backend": "file",
+            "token_endpoint": format!("{}/oauth/token", ACCOUNTS[0]),
+            "login": 1,
+            "signed_out_at": 0
+        });
+        impeccable_account::store::write_private(&acc_dir.join("state.json"), state.to_string().as_bytes()).unwrap();
+
+        let env = std::collections::HashMap::from([
+            ("HOME".into(), root.display().to_string()),
+            ("IMPECCABLE_HOME".into(), imp_home.display().to_string()),
+        ]);
+        let (io, _) = Io::captured("", root.clone(), env);
+        init_target(&io).unwrap();
+        // File-backed sign-in with missing credentials.json returns false so the login hint still shows.
+        assert!(!signed_in(&io));
+
+        // Once credentials.json exists for the same generation, signed_in returns true.
+        let secret = serde_json::json!({
+            "generation": 1,
+            "refresh_token": "r",
+            "access_token": "a",
+            "access_expires_at": 4_102_444_800u64
+        });
+        impeccable_account::store::write_private(
+            &acc_dir.join("credentials.json"),
+            secret.to_string().as_bytes(),
+        )
+        .unwrap();
+        assert!(signed_in(&io));
+
+        let mut signed_out = state;
+        signed_out["signed_in"] = serde_json::json!(false);
+        impeccable_account::store::write_private(&acc_dir.join("state.json"), signed_out.to_string().as_bytes()).unwrap();
+        assert!(!signed_in(&io));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
