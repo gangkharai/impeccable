@@ -16,13 +16,14 @@
 // agent's own covered screenshot, never Chrome's capture of the tab in front.
 // The person's Allow comes from the side panel only, never from the page. How it ends: Stop, the tab
 // closing, `browser_end`, the agent going away, the host going away, ten minutes idle, or an hour in all.
-import { AGENT, DEVICES, ops, stopOpening, walk, hooks } from './driver.js';
+import { AGENT, DEVICES, ops, releaseMouse, stopOpening, walk, hooks } from './driver.js';
 import { askSite } from './control.js';
 import { sync as rulesNow } from './net-hold.js';
 import { isConsentPage, isOwnPage, webOrigin } from './guard.js';
 import { current, dispatch, onView } from './store.js';
 import { isLive } from './view.js';
 import { COPY } from './panel/copy.js';
+import { closeTabPanel, openTabPanel } from './toolbar.js';
 import { BUILD } from '../shared/build.js';
 
 export const HOST = 'style.impeccable.browser';
@@ -38,6 +39,9 @@ const ALIGN_FINDINGS = 20;
 /** The most characters of one string in a finding, and of the findings in all. */
 const ALIGN_CHARS = 160;
 const ALIGN_BUDGET = 8_000;
+const LOG_ENTRIES = 20;
+const LOG_BUDGET = 8_000;
+const DRAG_STEPS = 6;
 
 /** The relay's port, while Chrome keeps the host running. */
 let port = null;
@@ -169,16 +173,45 @@ async function page(note = '') {
   return text(`${note ? `${note}\n` : ''}${head}\n\n${await treeText()}`);
 }
 
+/** Midpoint of a control by its ref at the current scroll position (without scrolling). */
+async function boxOf(ref) {
+  const { value: quad } = await ops.hear({ what: 'box', node: ref });
+  if (!Array.isArray(quad) || quad.length < 8) throw Object.assign(new Error(`nothing with ref ${ref} is on the page now; read the tree again`), { name: 'NotFound' });
+  return { x: (quad[0] + quad[2] + quad[4] + quad[6]) / 4, y: (quad[1] + quad[3] + quad[5] + quad[7]) / 4 };
+}
+
 /** Where a control by its ref is, at its middle, once scrolled into view. */
 async function pointOf(args) {
   if (Number.isInteger(args.ref)) {
     await ops.hear({ what: 'show', node: args.ref });
-    const { value: quad } = await ops.hear({ what: 'box', node: args.ref });
-    if (!Array.isArray(quad) || quad.length < 8) throw Object.assign(new Error(`nothing with ref ${args.ref} is on the page now; read the tree again`), { name: 'NotFound' });
-    return { x: (quad[0] + quad[2] + quad[4] + quad[6]) / 4, y: (quad[1] + quad[3] + quad[5] + quad[7]) / 4 };
+    return boxOf(args.ref);
   }
   if (Number.isFinite(args.x) && Number.isFinite(args.y)) return { x: args.x, y: args.y };
   return null;
+}
+
+const inView = (point, vp) => !vp || (point.x >= 0 && point.x <= vp.width && point.y >= 0 && point.y <= vp.height);
+
+/** Resolves both drag endpoints against the same scroll position, refusing drags that cannot keep both in view. */
+async function dragPoints(args) {
+  const hasFromRef = Number.isInteger(args.ref);
+  const hasFromXY = !hasFromRef && Number.isFinite(args.x) && Number.isFinite(args.y);
+  const hasToRef = Number.isInteger(args.toRef);
+  const hasToXY = !hasToRef && Number.isFinite(args.toX) && Number.isFinite(args.toY);
+  if ((!hasFromRef && !hasFromXY) || (!hasToRef && !hasToXY)) {
+    throw Object.assign(new Error('drag needs a start (ref or x, y) and destination (toRef or toX, toY)'), { name: 'Error' });
+  }
+  if (hasFromRef && hasToRef) {
+    await ops.hear({ what: 'show', node: args.ref });
+    await ops.hear({ what: 'show', node: args.toRef });
+  }
+  const vp = (hasFromRef || hasToRef) ? (await ops.hear({ what: 'viewport' })).value : null;
+  const from = hasFromRef ? await boxOf(args.ref) : { x: args.x, y: args.y };
+  const to = hasToRef ? await boxOf(args.toRef) : { x: args.toX, y: args.toY };
+  if ((hasFromRef || hasToRef) && (!inView(from, vp) || !inView(to, vp))) {
+    throw Object.assign(new Error('drag needs both start and destination in view at once; scroll or resize so both fit on screen'), { name: 'Error' });
+  }
+  return { from, to };
 }
 
 const settle = () => ops.waitForNetworkIdle({ idleTime: 300, timeout: 3000 }).catch(() => undefined);
@@ -229,23 +262,39 @@ function notice(host) {
     void Promise.resolve(chrome.action.setBadgeText({ text: '' })).catch(() => undefined);
   };
 }
-// The person's click on the notice is their press: the side panel opens where the agent works, with the question.
+// The person's click on the notice is their press: the side panel opens on the agent's tab, with the question.
 chrome.notifications?.onClicked.addListener((id) => {
   if (id !== NOTICE) return;
-  void chrome.windows?.getLastFocused?.().then((w) => chrome.sidePanel.open({ windowId: panelBefore?.windowId ?? w.id })).catch(() => undefined);
+  const targetTabId = (walk?.agent && Number.isInteger(walk.tabId)) ? walk.tabId : Number.isInteger(panelBefore?.tabId) ? panelBefore.tabId : null;
+  if (targetTabId !== null) {
+    if (panelBefore && !(panelBefore.open && targetTabId === panelBefore.tabId)) panelBefore.openedTabs.add(targetTabId);
+    void openTabPanel(targetTabId);
+  } else {
+    void chrome.tabs?.query?.({ active: true, lastFocusedWindow: true }).then(([front]) => {
+      if (!Number.isInteger(front?.id)) return;
+      if (panelBefore && !(panelBefore.open && front.id === panelBefore.tabId)) panelBefore.openedTabs.add(front.id);
+      return openTabPanel(front.id);
+    }).catch(() => undefined);
+  }
   void Promise.resolve(chrome.notifications.clear(NOTICE)).catch(() => undefined);
 });
 
-/** At the session's start: was the side panel open? If not, it opens for the run (where Chrome lets it). */
+/** At the session's start: was the side panel open? If not, it opens for the active tab during the run (where Chrome lets it). */
 async function notePanel() {
   if (panelBefore) return;
   const open = await Promise.resolve(chrome.runtime.getContexts?.({ contextTypes: ['SIDE_PANEL'] })).catch(() => null);
   const [front] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
   const windowId = front?.windowId ?? null;
-  // The panel of the agent's own window: one open in another window is that window's.
-  panelBefore = { open: Array.isArray(open) && open.some((context) => context.windowId === windowId), windowId };
+  const tabId = front?.id ?? null;
+  // The panel of the agent's own tab: one open in another window or another tab is that tab's.
+  panelBefore = {
+    open: Array.isArray(open) && open.some((context) => context.windowId === windowId && (context.tabId == null || context.tabId === -1 || context.tabId === tabId)),
+    windowId,
+    tabId,
+    openedTabs: new Set(),
+  };
   // Chrome may want a press of the person's for this: then the toolbar icon opens it, as for any question.
-  if (!panelBefore.open && panelBefore.windowId !== null) await Promise.resolve(chrome.sidePanel?.open?.({ windowId: panelBefore.windowId })).catch(() => undefined);
+  if (!panelBefore.open && tabId !== null && await openTabPanel(tabId)) panelBefore.openedTabs.add(tabId);
 }
 
 /** At the session's end: the panel as it was before, its default view or closed. */
@@ -253,10 +302,9 @@ function leavePanel() {
   dispatch({ type: 'agent-over' });
   const was = panelBefore;
   panelBefore = null;
-  if (!was || was.open || was.windowId === null) return;
-  if (typeof chrome.sidePanel?.close === 'function') void Promise.resolve(chrome.sidePanel.close({ windowId: was.windowId })).catch(() => undefined);
-  // A Chrome without `sidePanel.close`: that window's panel closes itself (panel.js), and no other.
-  else void Promise.resolve(chrome.runtime.sendMessage({ agentPanel: 'close', windowId: was.windowId })).catch(() => undefined);
+  if (!was) return;
+  for (const tabId of was.openedTabs) closeTabPanel(tabId, was.windowId);
+  if (!was.open && was.openedTabs.size === 0 && was.tabId === null && was.windowId !== null) closeTabPanel(null, was.windowId);
 }
 
 async function go(url) {
@@ -297,13 +345,34 @@ async function act(args) {
     logged(COPY.yourAgent.viewport(width, height));
     return page();
   }
-  const at = await pointOf(args);
+  const at = op === 'drag' ? null : await pointOf(args);
   const name = Number.isInteger(args.ref) ? refs.get(args.ref) : null;
   const { blocked } = await watching(async () => {
     if (op === 'click') {
       if (!at) throw Object.assign(new Error('click needs a ref or x and y'), { name: 'Error' });
       await ops.mouse({ action: 'click', x: at.x, y: at.y });
       logged(name ? COPY.yourAgent.clicked(name) : COPY.yourAgent.clickedAt(Math.round(at.x), Math.round(at.y)));
+    } else if (op === 'hover') {
+      if (!at) throw Object.assign(new Error('hover needs a ref or x and y'), { name: 'Error' });
+      await ops.mouse({ action: 'move', x: at.x, y: at.y });
+      logged(name ? COPY.yourAgent.hovered(name) : COPY.yourAgent.hoveredAt(Math.round(at.x), Math.round(at.y)));
+    } else if (op === 'drag') {
+      const { from, to } = await dragPoints(args);
+      const toName = Number.isInteger(args.toRef) ? refs.get(args.toRef) : null;
+      await ops.mouse({ action: 'move', x: from.x, y: from.y });
+      let completed = false;
+      try {
+        await ops.mouse({ action: 'down' });
+        for (let step = 1; step <= DRAG_STEPS; step += 1) {
+          const t = step / DRAG_STEPS;
+          await ops.mouse({ action: 'move', x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t });
+        }
+        await ops.mouse({ action: 'up' });
+        completed = true;
+      } finally {
+        if (!completed) await releaseMouse();
+      }
+      logged(COPY.yourAgent.dragged(name, toName));
     } else if (op === 'type') {
       if (at) await ops.mouse({ action: 'click', x: at.x, y: at.y });
       await ops.keyboard({ action: 'type', text: String(args.text ?? '') });
@@ -347,7 +416,28 @@ async function look(args) {
     if (!VIEWS.includes(name)) return refused(`view needs a view: ${VIEWS.join(', ')}.`);
     return image((await ops.measure({ what: 'view', view: name })).value.data, 'image/jpeg');
   }
+  if (kind === 'console' || kind === 'network') {
+    const { value } = await ops.hear({ what: kind });
+    return text(JSON.stringify(logAnswer(kind, value)));
+  }
   return refused(`browser_look has no kind ${String(kind).slice(0, 30)}.`);
+}
+
+/** Keeps the most recent redacted console/network entries within the turn budget. */
+export function logAnswer(kind, list) {
+  const all = Array.isArray(list) ? list : [];
+  const kept = [];
+  let size = 0;
+  for (let i = all.length - 1; i >= 0 && kept.length < LOG_ENTRIES; i -= 1) {
+    const entry = all[i];
+    const cost = JSON.stringify(entry).length;
+    if (size + cost > LOG_BUDGET && kept.length > 0) break;
+    kept.push(entry);
+    size += cost;
+  }
+  kept.reverse();
+  const more = all.length - kept.length;
+  return { kind, entries: kept, ...(more > 0 ? { more } : {}) };
 }
 
 /** The views `browser_look view` draws: the CLI's `shot --view`, but for gray and mirror, which stay the CLI's alone (REN-2750). */

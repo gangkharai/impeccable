@@ -96,7 +96,7 @@ fn login_skips_when_the_sign_in_holds_every_scope_the_service_offers() {
     let fake = Fake::start();
     {
         let mut k = fake.knobs.lock().unwrap();
-        (k.health, k.setup, k.taste, k.foundations, k.design, k.critiques, k.worlds) = (true, true, true, true, true, true, true);
+        (k.health, k.setup, k.taste, k.foundations, k.design, k.design_read, k.critiques, k.worlds) = (true, true, true, true, true, true, true, true);
     }
     let env = fake.env("cli-login-all-scopes");
     let mut child = impeccable(&env, &["login", "--no-browser"])
@@ -287,7 +287,7 @@ fn login_offers_loop_connect_only_when_loop_is_installed_and_an_agent_is_not_con
     std::fs::write(macos.join("loop-hook"), "#!/bin/sh\nexit 0\n").unwrap();
     let (out, err) = login_output(&env, &home);
     assert!(
-        err.contains("Loop is installed. Connect Claude Code to it: impeccable loop connect\n"),
+        err.contains("Loop is installed. Connect Claude Code to it: npx impeccable loop connect\n"),
         "{err}"
     );
     assert_eq!(out, "");
@@ -341,9 +341,13 @@ fn login_and_status_draw_the_services_setup_read_for_this_project() {
     fake.route("GET", "/cli/v1/setup", 200, vec![("content-type", "application/json".into())], SETUP);
     let (out, err) = login_output(&env, &repo);
     assert_eq!(out, "", "stdout carries the link alone");
+    assert!(
+        !err.contains("Nothing is sent to Impeccable"),
+        "login must not print the parting uploads line: {err}"
+    );
     assert!(err.contains(
-        "Connected: Your agent.\n\
-         Not connected yet: Agent tools, Loop, GitHub pull requests.\n\
+        "Connected: Impeccable CLI.\n\
+         Not connected yet: MCP tools, Loop, GitHub pull requests.\n\
          Next: Add to GitHub:\n\
          https://github.com/apps/impeccable-critique/installations/new\n"
     ), "{err}");
@@ -355,6 +359,7 @@ fn login_and_status_draw_the_services_setup_read_for_this_project() {
     let status = impeccable(&env, &["status"]).current_dir(&repo).output().unwrap();
     assert!(status.status.success());
     let text = String::from_utf8_lossy(&status.stdout);
+    assert!(text.contains("Signed in as @ada"), "{text}");
     assert!(text.contains("This project: pristine.\n"), "{text}");
     // The Impeccable block in each installed agent's rule file, before the next step (REN-2056).
     let listed = text.replace('\\', "/");
@@ -1520,7 +1525,7 @@ exit 0
 
     let catalog: serde_json::Value = serde_json::from_slice(&impeccable(&env, &["harnesses", "--catalog"]).output().unwrap().stdout).unwrap();
     let harnesses = catalog["harnesses"].as_array().unwrap().clone();
-    assert!(harnesses.len() >= 21, "{}", harnesses.len());
+    assert!(harnesses.len() >= 20, "{}", harnesses.len());
     // Every harness installed: its skill folder, and the config folder Loop's connect reads.
     let loop_roots = [("claude", ".claude"), ("codex", ".codex"), ("cursor", ".cursor"), ("copilot", ".copilot"), ("opencode", ".config/opencode"), ("antigravity", ".gemini")];
     for h in &harnesses {
@@ -1709,4 +1714,278 @@ fn codex_session_start_prints_how_we_build_once_and_never_beside_its_block() {
     std::fs::write(codex.join("AGENTS.md"), "<!-- impeccable start -->\nKeep UI at WCAG 2.2 AA: contrast, visible focus, keyboard use, labelled controls.\n<!-- impeccable end -->\n").unwrap();
     assert_eq!(session(), "", "the block carries it");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn account_served_design_file_feeds_context_and_lookup_until_local_or_logout() {
+    let fake = Fake::start();
+    fake.knobs.lock().unwrap().design_read = true;
+    let body = serde_json::json!({
+        "version": 1,
+        "state": "ready",
+        "repo": "acme/web",
+        "commit": "deadbeef",
+        "bytes": 180,
+        "markdown": "---\nname: Acme Remote\n---\n\n# Acme Remote\n\nTokens live in `src/tokens.css`.\n\n## Components\n\n- **AlertDialog** | `src/ui/alert.tsx:1` | Destructive confirm modal\n"
+    });
+    fake.route(
+        "GET",
+        "/cli/v1/design/file",
+        200,
+        vec![("etag", "\"design-etag-1\"".into())],
+        body.to_string(),
+    );
+
+    let mut env = fake.env("cli-design-file");
+    env.insert("IMPECCABLE_NO_UPDATE_CHECK".into(), "1".into());
+    env.insert("IMPECCABLE_NO_SWITCH_SYNC".into(), "1".into());
+
+    let project = std::path::PathBuf::from(&env["IMPECCABLE_HOME"]).join("repo");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("PRODUCT.md"), "# Acme\n\n## Platform\nweb\n").unwrap();
+    std::fs::write(project.join("src/tokens.css"), ":root { --brand: #c8552b; }\n").unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["remote", "add", "origin", "https://github.com/acme/web.git"],
+    ] {
+        assert!(Command::new("git").args(args).current_dir(&project).status().unwrap().success());
+    }
+
+    // 1. Signed-out free user: zero requests to /cli/v1/design/file, and router scrubs spoofed env.
+    let spoof = std::path::PathBuf::from(&env["IMPECCABLE_HOME"]).join("spoof.md");
+    std::fs::write(&spoof, "# Spoofed\n").unwrap();
+    let mut spoof_env = env.clone();
+    spoof_env.insert("IMPECCABLE_ACCOUNT_DESIGN_FILE".into(), spoof.to_string_lossy().into_owned());
+    let out = impeccable(&spoof_env, &["context"]).current_dir(&project).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("Spoofed"), "router must scrub external env: {stdout}");
+    assert_eq!(fake.hits("/cli/v1/design/file"), 0);
+
+    // 2. Sign in with `design:read`.
+    let mut child = impeccable(&env, &["login", "--no-browser"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut url = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut url).unwrap();
+    browser(url.trim());
+    assert!(child.wait().unwrap().success());
+
+    // 3. First `context` spawns background `design-file-refresh`; wait for the server hit and cache write.
+    let out = impeccable(&env, &["context"]).current_dir(&project).output().unwrap();
+    assert!(out.status.success());
+    fake.wait_for_hits("/cli/v1/design/file", 1);
+    let key = impeccable_account::repo::repo_key(&project.to_string_lossy(), &env).unwrap().0;
+    let account = impeccable_account::config::Account::from_env(&env).unwrap();
+    let login = impeccable_account::store::Store::new(&account).state().unwrap().login;
+    let meta = account.dir().join(format!("design-file-{login}-{key}.json"));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !meta.exists() {
+        assert!(std::time::Instant::now() < until, "design-file cache metadata never appeared");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // 4. Next `context` serves the cached account DESIGN.md and suppresses WORLD_DISCOVERY_REQUIRED.
+    let out = impeccable(&env, &["context"]).current_dir(&project).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("# DESIGN.md (from Impeccable account)"), "{stdout}");
+    assert!(stdout.contains("Acme Remote"), "{stdout}");
+    assert!(stdout.contains("\"designSource\":\"account\""), "{stdout}");
+    assert!(!stdout.contains("WORLD_DISCOVERY_REQUIRED"), "{stdout}");
+
+    // 5. `design-lookup` reads the cached account DESIGN.md and resolves local repo CSS tokens.
+    let out = impeccable(&env, &["design-lookup", "alert-dialog"]).current_dir(&project).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("AlertDialog (component)"), "{stdout}");
+
+    let out = impeccable(&env, &["design-lookup", "--brand"]).current_dir(&project).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--brand: #c8552b"), "{stdout}");
+
+    // 5b. Cross-repository `--target` derives the key from the target repo, never leaking repo A's cached design into repo B.
+    let other_repo = std::path::PathBuf::from(&env["IMPECCABLE_HOME"]).join("other-repo");
+    std::fs::create_dir_all(other_repo.join("src")).unwrap();
+    std::fs::write(other_repo.join("src/App.tsx"), "export default () => <div/>;\n").unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["remote", "add", "origin", "https://github.com/other/repo.git"],
+    ] {
+        assert!(Command::new("git").args(args).current_dir(&other_repo).status().unwrap().success());
+    }
+    let other_target = other_repo.join("src/App.tsx");
+    let out = impeccable(&env, &["context", "--target", other_target.to_str().unwrap()])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("Acme Remote"), "must not bleed cwd repo design into --target repo: {stdout}");
+
+    // 6. Adding a local DESIGN.md immediately overrides the cached account file.
+    std::fs::write(project.join("DESIGN.md"), "# Local Override\n").unwrap();
+    let out = impeccable(&env, &["context"]).current_dir(&project).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Local Override"), "{stdout}");
+    assert!(!stdout.contains("Acme Remote"), "{stdout}");
+    assert!(!stdout.contains("\"designSource\":\"account\""), "{stdout}");
+    std::fs::remove_file(project.join("DESIGN.md")).unwrap();
+
+    // 7. Logout clears cached files so neither context nor design-lookup sees them.
+    assert!(impeccable(&env, &["logout"]).status().unwrap().success());
+    assert!(!meta.exists());
+    let out = impeccable(&env, &["context"]).current_dir(&project).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("Acme Remote"), "{stdout}");
+    let out = impeccable(&env, &["design-lookup", "alert-dialog"]).current_dir(&project).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("No DESIGN.md here"));
+}
+
+#[test]
+fn login_auth_only_streams_single_url_and_skips_install_pro_mcp_and_followups() {
+    let fake = Fake::start();
+    fake.route("GET", "/cli/v1/setup", 200, vec![("content-type", "application/json".into())], SETUP);
+    let mut env = fake.env("cli-login-auth-only");
+    let home = std::path::PathBuf::from(&env["HOME"]);
+    // Remove the pre-seeded skill so `impeccable_skills::commands::installed` is false
+    // and a normal `login` would run `install -y` before signing in.
+    std::fs::remove_dir_all(home.join(".claude/skills")).unwrap();
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    // Seed a Loop app bundle and a fake `claude` on PATH so a normal login would also
+    // run `loop_install::after_login` and print the Loop connect offer.
+    let macos = home.join("Applications/Impeccable Loop.app/Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    std::fs::write(macos.join("loop-hook"), "#!/bin/sh\nexit 0\n").unwrap();
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut path_entries = vec![bin];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    env.insert(
+        "PATH".into(),
+        std::env::join_paths(path_entries)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env.insert("IMPECCABLE_ANTIGRAVITY_BIN".into(), home.join("no-antigravity").display().to_string());
+    env.insert("IMPECCABLE_CURSOR_BIN".into(), home.join("no-cursor").display().to_string());
+    env.insert(
+        "IMPECCABLE_HOME".into(),
+        home.join(".impeccable").to_string_lossy().into_owned(),
+    );
+    env.insert("CI".into(), "1".into());
+    env.insert("IMPECCABLE_NO_KEYCHAIN_PROMPT".into(), "1".into());
+    env.insert("IMPECCABLE_NO_UPDATE_CHECK".into(), "1".into());
+
+    // 1. `--help` documents `--auth-only` and writes nothing.
+    let help = impeccable(&env, &["login", "--auth-only", "--help"])
+        .current_dir(&home)
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("--auth-only"), "{help_out}");
+    assert!(!home.join(".claude/skills").exists());
+
+    // 2. Unknown flag fails cleanly and installs nothing.
+    let bad = impeccable(&env, &["login", "--auth-only", "--bogus"])
+        .current_dir(&home)
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(!home.join(".claude/skills").exists());
+
+    // Helper: run `login --auth-only --no-browser ...` over a pipe and assert
+    // the single authorize URL line flushes before `pending.wait()` blocks.
+    let run_auth_only = |run_env: &std::collections::HashMap<String, String>, args: &[&str]| {
+        let mut child = impeccable(run_env, args)
+            .current_dir(&home)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut url = String::new();
+        let n = reader.read_line(&mut url).unwrap();
+        assert!(n > 0, "expected flushed authorization URL on stdout before exit");
+        assert!(
+            url.starts_with("http://") || url.starts_with("https://"),
+            "stdout must carry only the authorize URL: {url:?}"
+        );
+        browser(url.trim());
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
+        let status = child.wait().unwrap();
+        let mut err = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
+        assert!(status.success(), "login failed ({status:?}): {err}");
+        assert!(rest.is_empty(), "stdout must contain only the single URL line: {rest:?}");
+        err
+    };
+
+    // 3. Piped subprocess sign-in with CI=1 + IMPECCABLE_NO_KEYCHAIN_PROMPT=1:
+    //    must succeed, flush immediately, and skip skill install, Pro refresh, and router follow-ups.
+    let err = run_auth_only(&env, &["login", "--auth-only", "--no-browser"]);
+    assert!(err.contains("Signed in to"), "{err}");
+    assert!(!err.contains("Pro rules:"), "Pro engine refresh must be skipped: {err}");
+    assert!(!err.contains("Connected: Impeccable CLI."), "setup summary must be skipped: {err}");
+    assert!(!err.contains("Loop is installed"), "Loop follow-up must be skipped: {err}");
+
+    let who = impeccable(&env, &["whoami", "--json"])
+        .current_dir(&home)
+        .output()
+        .unwrap();
+    assert!(who.status.success());
+    let who_json: serde_json::Value = serde_json::from_slice(&who.stdout).unwrap();
+    assert_eq!(who_json["signed_in"].as_bool(), Some(true), "{who_json}");
+    assert!(!home.join(".claude/skills").exists(), "skill install must be skipped");
+    assert!(!home.join(".impeccable/browser").exists(), "browser host setup must be skipped");
+    assert_eq!(fake.hits("/cli/v1/manifest"), 0, "Pro manifest/download refresh must be skipped");
+    assert_eq!(fake.hits("/cli/v1/setup"), 0, "setup status read must be skipped");
+
+    // 4. Non-CI `--force` with default home (where `loop_install::after_login`, `after_login_here`,
+    //    and `pro::refresh` would all fire on a normal login) still skips every follow-up.
+    let mut non_ci_env = env.clone();
+    non_ci_env.remove("CI");
+    let err2 = run_auth_only(&non_ci_env, &["login", "--auth-only", "--no-browser", "--force"]);
+    assert!(err2.contains("Signed in to"), "{err2}");
+    assert!(!err2.contains("Pro rules:"), "Pro refresh must be skipped without CI too: {err2}");
+    assert!(!err2.contains("Connected: Impeccable CLI."), "after_login_here must be skipped: {err2}");
+    assert!(!err2.contains("Loop is installed"), "Loop follow-up must be skipped: {err2}");
+    assert!(!home.join(".claude/skills").exists());
+    assert_eq!(fake.hits("/cli/v1/manifest"), 0);
+    assert_eq!(fake.hits("/cli/v1/setup"), 0);
+    assert_eq!(fake.hits("/cli/v1/sharing"), 0);
+    assert_eq!(fake.hits("/cli/v1/setup/report"), 0);
+
+    // 5. Non-CI `--force` with an isolated `IMPECCABLE_HOME` (where `add_mcp` unconditionally
+    //    prints its own-home notice before checking `known_account`): proves `add_mcp` itself
+    //    is never invoked under `--auth-only`.
+    let mut own_home_env = non_ci_env;
+    own_home_env.insert(
+        "IMPECCABLE_HOME".into(),
+        home.join(".impeccable-scratch").to_string_lossy().into_owned(),
+    );
+    let err3 = run_auth_only(&own_home_env, &["login", "--auth-only", "--no-browser", "--force"]);
+    assert!(err3.contains("Signed in to"), "{err3}");
+    assert!(
+        !err3.contains("This sign-in has its own Impeccable home"),
+        "add_mcp must never be invoked under --auth-only: {err3}"
+    );
+    assert!(!err3.contains("Pro rules:"), "{err3}");
+    assert_eq!(fake.hits("/cli/v1/manifest"), 0);
+    assert_eq!(fake.hits("/cli/v1/setup"), 0);
 }

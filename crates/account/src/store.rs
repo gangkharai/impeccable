@@ -69,6 +69,18 @@ pub struct State {
     /// are never auto-migrated later.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_until_signed: bool,
+    /// Set when a sign-in moved from the file store back to the OS keychain so
+    /// a failed delete or crash before `credentials.json` is unlinked and
+    /// synced is retried on later loads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_file_cleanup: bool,
+    /// Set durably under the lifecycle lock BEFORE an unsigned macOS release
+    /// build's single interactive Keychain read to move an existing Keychain
+    /// sign-in to the private file store. Once set, the CLI never prompts the
+    /// macOS Keychain again for this sign-in until a fresh login or a
+    /// Developer ID-signed build clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keychain_migration_attempted: bool,
 }
 
 /// The most a saved secret may take: one Windows Credential Manager blob
@@ -127,6 +139,31 @@ pub(crate) fn env_credential_store_override() -> Option<Backend> {
     std::env::var("IMPECCABLE_CREDENTIAL_STORE")
         .ok()
         .and_then(|v| parse_credential_store_override(&v))
+}
+
+/// Whether a raw `IMPECCABLE_NO_KEYCHAIN_PROMPT` env value disables all
+/// interactive OS keychain operations.
+pub(crate) fn parse_no_keychain_prompt(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// True when `IMPECCABLE_NO_KEYCHAIN_PROMPT` is truthy in the current process
+/// environment, forcing every Keychain operation across every verb to be
+/// strictly non-interactive (zero macOS Keychain dialogs).
+pub fn no_keychain_prompt() -> bool {
+    std::env::var("IMPECCABLE_NO_KEYCHAIN_PROMPT")
+        .ok()
+        .is_some_and(|v| parse_no_keychain_prompt(&v))
+}
+
+/// [`no_keychain_prompt`], consulting `env` first when a caller passes an
+/// explicit environment map.
+pub fn no_keychain_prompt_in(env: &HashMap<String, String>) -> bool {
+    env.get("IMPECCABLE_NO_KEYCHAIN_PROMPT")
+        .map_or_else(no_keychain_prompt, |v| parse_no_keychain_prompt(v))
 }
 
 /// True on an unsigned macOS release build: new sign-ins default to the file
@@ -497,8 +534,51 @@ impl Store {
         }
         let bytes = match state.backend {
             Backend::File => read_private(&self.dir.join("credentials.json"))?,
-            Backend::Keychain => keychain::get(SERVICE, &self.keychain_account())?,
+            Backend::Keychain => {
+                if no_keychain_prompt() {
+                    return self.try_secret_noninteractive(state);
+                }
+                if macos_unsigned_release()
+                    && env_credential_store_override() != Some(Backend::Keychain)
+                {
+                    return Err(
+                        "refusing interactive macOS keychain read on an unsigned release build; sign in again to store credentials privately in ~/.impeccable".into(),
+                    );
+                }
+                keychain::get(SERVICE, &self.keychain_account())?
+            }
         };
+        Ok(bytes.and_then(|b| serde_json::from_slice(&b).ok()))
+    }
+
+    /// The single permitted interactive Keychain read on an unsigned macOS
+    /// release build: caller MUST hold the lifecycle lock and MUST have already
+    /// durably persisted `state.keychain_migration_attempted = true` to disk.
+    pub(crate) fn try_secret_for_migration(
+        &self,
+        _lock: &Lock,
+        state: &State,
+    ) -> Result<Option<Secret>, String> {
+        if !state.signed_in || state.backend != Backend::Keychain {
+            return Ok(None);
+        }
+        if no_keychain_prompt() {
+            return self.try_secret_noninteractive(state);
+        }
+        if !state.keychain_migration_attempted
+            || !self.try_recorded_state()?.is_some_and(|disk| {
+                disk.signed_in
+                    && disk.backend == Backend::Keychain
+                    && disk.keychain_migration_attempted
+                    && disk.generation == state.generation
+            })
+        {
+            return Err(
+                "refusing interactive keychain migration read before recording one-shot marker"
+                    .into(),
+            );
+        }
+        let bytes = keychain::get(SERVICE, &self.keychain_account())?;
         Ok(bytes.and_then(|b| serde_json::from_slice(&b).ok()))
     }
 
@@ -507,14 +587,34 @@ impl Store {
         &self,
         state: &State,
     ) -> Result<Option<Secret>, String> {
+        if !state.signed_in {
+            return Ok(None);
+        }
         #[cfg(target_os = "macos")]
-        if state.signed_in && state.backend == Backend::Keychain {
+        if state.backend == Backend::Keychain {
             return Ok(
                 keychain::get_noninteractive(SERVICE, &self.keychain_account())?
                     .and_then(|b| serde_json::from_slice(&b).ok()),
             );
         }
+        #[cfg(not(target_os = "macos"))]
+        if state.backend == Backend::Keychain && no_keychain_prompt() {
+            return Err(
+                "interactive keychain read disabled by IMPECCABLE_NO_KEYCHAIN_PROMPT".into(),
+            );
+        }
         self.try_secret(state)
+    }
+
+    /// Read a private file-store secret copy if one exists beside `state.json`
+    /// for the same sign-in generation. Used during non-interactive logout so a
+    /// Keychain sign-in whose file copy is present can still revoke its grant.
+    pub(crate) fn file_secret_fallback(&self, state: &State) -> Option<Secret> {
+        read_private(&self.dir.join("credentials.json"))
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<Secret>(&b).ok())
+            .filter(|sec| sec.generation == state.generation)
     }
 
     /// Whether a non-interactive caller (MCP server, background worker) can
@@ -534,13 +634,37 @@ impl Store {
         self.ensure_dir()?;
         let bytes = serde_json::to_vec(secret).map_err(|e| e.to_string())?;
         match state.backend {
-            Backend::File => write_private(&self.dir.join("credentials.json"), &bytes)?,
-            Backend::Keychain => keychain::set(SERVICE, &self.keychain_account(), &bytes)?,
+            Backend::File => {
+                write_private(&self.dir.join("credentials.json"), &bytes)?;
+                let mut committed = state.clone();
+                committed.pending_file_cleanup = false;
+                self.write_state(&committed)?;
+                let _ = self.remove_keychain_secret_noninteractive();
+            }
+            Backend::Keychain => {
+                if no_keychain_prompt() {
+                    return self.save_noninteractive(_lock, state, secret);
+                }
+                if macos_unsigned_release()
+                    && env_credential_store_override() != Some(Backend::Keychain)
+                {
+                    return Err(
+                        "refusing interactive macOS keychain write on an unsigned release build"
+                            .into(),
+                    );
+                }
+                let needs_file_cleanup = state.pending_file_cleanup || self.has_credentials_files();
+                keychain::set(SERVICE, &self.keychain_account(), &bytes)?;
+                let mut committed = state.clone();
+                committed.pending_file_cleanup = needs_file_cleanup;
+                self.write_state(&committed)?;
+                if needs_file_cleanup {
+                    // Check the delete and sync the directory; if either fails,
+                    // `pending_file_cleanup` stays true on disk for later loads to retry.
+                    let _ = self.finish_pending_file_cleanup(_lock, &mut committed);
+                }
+            }
         }
-        self.write_state(state)?;
-        // A sign-in that moved to the other backend leaves nothing behind,
-        // without prompting on a locked or missing keychain when saving to file.
-        let _ = self.remove_secret_noninteractive(Some(state.backend));
         Ok(())
     }
 
@@ -552,32 +676,150 @@ impl Store {
         state: &State,
         secret: &Secret,
     ) -> Result<(), String> {
+        let mut next = state.clone();
+        self.save_noninteractive_tracking(_lock, &mut next, secret)
+    }
+
+    /// [`Store::save_noninteractive`], updating `state.pending_file_cleanup` to
+    /// reflect whether old `credentials.json` cleanup finished or remains pending.
+    pub(crate) fn save_noninteractive_tracking(
+        &self,
+        _lock: &Lock,
+        state: &mut State,
+        secret: &Secret,
+    ) -> Result<(), String> {
         self.ensure_dir()?;
         let bytes = serde_json::to_vec(secret).map_err(|e| e.to_string())?;
         match state.backend {
-            Backend::File => write_private(&self.dir.join("credentials.json"), &bytes)?,
+            Backend::File => {
+                write_private(&self.dir.join("credentials.json"), &bytes)?;
+                state.pending_file_cleanup = false;
+                self.write_state(state)?;
+                let _ = self.remove_keychain_secret_noninteractive();
+            }
             Backend::Keychain => {
-                keychain::set_noninteractive(SERVICE, &self.keychain_account(), &bytes)?
+                let needs_file_cleanup = state.pending_file_cleanup || self.has_credentials_files();
+                keychain::set_noninteractive(SERVICE, &self.keychain_account(), &bytes)?;
+                // Verify the written Keychain item can be read back without user
+                // interaction before committing state.json or deleting credentials.json.
+                self.verify_keychain_readback_noninteractive(secret)?;
+                state.pending_file_cleanup = needs_file_cleanup;
+                self.write_state(state)?;
+                if needs_file_cleanup {
+                    let _ = self.finish_pending_file_cleanup(_lock, state);
+                }
             }
         }
-        self.write_state(state)?;
-        let _ = self.remove_secret_noninteractive(Some(state.backend));
         Ok(())
     }
 
-    fn remove_secret_noninteractive(&self, keep: Option<Backend>) -> Result<(), String> {
-        if keep != Some(Backend::File) {
-            match fs::remove_file(self.dir.join("credentials.json")) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("could not delete the stored sign-in: {e}"))
-                }
-                _ => {}
+    fn verify_keychain_readback_noninteractive(&self, expected: &Secret) -> Result<(), String> {
+        let raw = {
+            #[cfg(target_os = "macos")]
+            {
+                keychain::get_noninteractive(SERVICE, &self.keychain_account())?
             }
-        }
-        if keychain::AVAILABLE && keep != Some(Backend::Keychain) {
-            keychain::delete_noninteractive(SERVICE, &self.keychain_account())?;
+            #[cfg(not(target_os = "macos"))]
+            {
+                keychain::get(SERVICE, &self.keychain_account())?
+            }
+        };
+        let verified = raw
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Secret>(b).ok())
+            .is_some_and(|s| s == *expected);
+        if !verified {
+            return Err("keychain item could not be verified without user interaction".into());
         }
         Ok(())
+    }
+
+    fn is_credentials_staging_name(name: &str) -> bool {
+        name.starts_with(".credentials.json.") && name.ends_with(".tmp")
+    }
+
+    fn has_credentials_files(&self) -> bool {
+        if fs::symlink_metadata(self.dir.join("credentials.json")).is_ok() {
+            return true;
+        }
+        fs::read_dir(&self.dir).ok().is_some_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(Self::is_credentials_staging_name)
+            })
+        })
+    }
+
+    fn remove_credentials_file_synced(&self) -> Result<(), String> {
+        match fs::remove_file(self.dir.join("credentials.json")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not delete the stored sign-in: {e}")),
+        }
+        match fs::read_dir(&self.dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(Self::is_credentials_staging_name)
+                    {
+                        match fs::remove_file(entry.path()) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                return Err(format!(
+                                    "could not delete abandoned sign-in staging file: {e}"
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("could not scan sign-in directory: {e}")),
+        }
+        #[cfg(unix)]
+        sync_dir(&self.dir)
+            .map_err(|e| format!("could not sync the sign-in directory: {e}"))?;
+        Ok(())
+    }
+
+    /// Remove a leftover `credentials.json` (and any abandoned `.credentials.json.*.tmp`
+    /// staging files) after returning to the OS keychain, sync the account directory so
+    /// the unlink is durable, and clear `pending_file_cleanup` on disk only once both
+    /// succeed. When the OS keychain is available, verifies the Keychain secret is
+    /// readable without interaction before deleting the file copy.
+    pub(crate) fn finish_pending_file_cleanup(
+        &self,
+        _lock: &Lock,
+        state: &mut State,
+    ) -> Result<(), String> {
+        if state.backend != Backend::Keychain || !state.pending_file_cleanup {
+            return Ok(());
+        }
+        if keychain::AVAILABLE {
+            let readable = self
+                .try_secret_noninteractive(state)?
+                .is_some_and(|s| s.generation == state.generation);
+            if !readable {
+                return Err("keychain item could not be verified without user interaction".into());
+            }
+        }
+        self.remove_credentials_file_synced()?;
+        state.pending_file_cleanup = false;
+        self.write_state(state)?;
+        Ok(())
+    }
+
+    fn remove_keychain_secret_noninteractive(&self) -> Result<KeychainDeleteOutcome, String> {
+        if keychain::AVAILABLE {
+            keychain::delete_noninteractive(SERVICE, &self.keychain_account())
+        } else {
+            Ok(KeychainDeleteOutcome::Removed)
+        }
     }
 
     pub fn write_state(&self, state: &State) -> Result<(), String> {
@@ -591,6 +833,7 @@ impl Store {
     /// issuer wrote is left alone, and the change is ordered with theirs by
     /// [`Store::taste_lock_for`].
     pub fn clear_taste(&self, _lock: &Lock) {
+        crate::taste::clear_bg_paused(&self.account);
         if let Ok(taste) = Store::taste_lock_for(&self.account.home, Duration::from_secs(3)) {
             self.clear_taste_holding(&taste);
         }
@@ -640,10 +883,20 @@ impl Store {
         previous: Option<&State>,
         fallback: Backend,
     ) -> Result<(), String> {
+        self.sign_out_report(_lock, previous, fallback).map(|_| ())
+    }
+
+    pub(crate) fn sign_out_report(
+        &self,
+        _lock: &Lock,
+        previous: Option<&State>,
+        fallback: Backend,
+    ) -> Result<SignOutCleanup, String> {
         self.write_tombstone(_lock, previous, fallback)?;
         self.remove_secret_after_sign_out(
             previous.map(|s| s.backend),
             keychain::AVAILABLE,
+            macos_unsigned_release() || no_keychain_prompt(),
             || keychain::delete(SERVICE, &self.keychain_account()),
             || keychain::delete_noninteractive(SERVICE, &self.keychain_account()),
         )
@@ -653,26 +906,28 @@ impl Store {
         &self,
         previous_backend: Option<Backend>,
         keychain_available: bool,
+        macos_unsigned: bool,
         delete_interactive: impl FnOnce() -> Result<(), String>,
-        delete_noninteractive: impl FnOnce() -> Result<(), String>,
-    ) -> Result<(), String> {
-        match fs::remove_file(self.dir.join("credentials.json")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("could not delete the stored sign-in: {e}"))
-            }
-            _ => {}
-        }
-        if previous_backend == Some(Backend::Keychain) {
+        delete_noninteractive: impl FnOnce() -> Result<KeychainDeleteOutcome, String>,
+    ) -> Result<SignOutCleanup, String> {
+        self.remove_credentials_file_synced()?;
+        let mut cleanup = SignOutCleanup::default();
+        if previous_backend == Some(Backend::Keychain) && !macos_unsigned {
             if keychain_available {
                 delete_interactive()?;
             }
         } else if keychain_available {
             // Best-effort cleanup of any stale keychain entry when signing out
-            // of a file-backed or empty store; never fail or prompt on a
-            // missing/locked keychain.
-            let _ = delete_noninteractive();
+            // of a file-backed store, an empty store, or on an unsigned macOS
+            // release build; never fail or prompt on a missing/locked keychain.
+            let deleted = delete_noninteractive();
+            if previous_backend == Some(Backend::Keychain)
+                && !matches!(deleted, Ok(KeychainDeleteOutcome::Removed))
+            {
+                cleanup.keychain_delete_skipped = true;
+            }
         }
-        Ok(())
+        Ok(cleanup)
     }
 
     /// [`Store::sign_out`] for a non-interactive caller (MCP server, background
@@ -684,9 +939,31 @@ impl Store {
         previous: Option<&State>,
         fallback: Backend,
     ) -> Result<(), String> {
+        self.sign_out_noninteractive_report(_lock, previous, fallback)
+            .map(|_| ())
+    }
+
+    pub(crate) fn sign_out_noninteractive_report(
+        &self,
+        _lock: &Lock,
+        previous: Option<&State>,
+        fallback: Backend,
+    ) -> Result<SignOutCleanup, String> {
         self.write_tombstone(_lock, previous, fallback)?;
-        let _ = self.remove_secret_noninteractive(None);
-        Ok(())
+        self.remove_credentials_file_synced()?;
+        let kc_removed = if keychain::AVAILABLE {
+            matches!(
+                self.remove_keychain_secret_noninteractive(),
+                Ok(KeychainDeleteOutcome::Removed)
+            )
+        } else {
+            true
+        };
+        let keychain_delete_skipped =
+            previous.is_some_and(|s| s.backend == Backend::Keychain) && !kc_removed;
+        Ok(SignOutCleanup {
+            keychain_delete_skipped,
+        })
     }
 
     fn write_tombstone(
@@ -711,11 +988,96 @@ impl Store {
             revocation_endpoint: previous.and_then(|s| s.revocation_endpoint.clone()),
             login: 0,
             file_until_signed: false,
+            pending_file_cleanup: false,
+            keychain_migration_attempted: false,
         };
         self.write_state(&tomb)?;
         // A signed-out person keeps no plan for `context` to name.
         crate::plan_hint::clear(&self.account);
+        crate::design_file::clear(&self.account);
         self.clear_taste(_lock);
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::ffi::c_void;
+    use std::os::unix::io::RawFd;
+
+    const ACL_TYPE_EXTENDED: u32 = 0x0000_0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+
+    unsafe extern "C" {
+        fn acl_init(count: libc::c_int) -> *mut c_void;
+        fn acl_free(obj_p: *mut c_void) -> libc::c_int;
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: u32) -> *mut c_void;
+        fn acl_set_fd_np(fd: libc::c_int, acl: *mut c_void, acl_type: u32) -> libc::c_int;
+        fn acl_get_entry(
+            acl: *mut c_void,
+            entry_id: libc::c_int,
+            entry_p: *mut *mut c_void,
+        ) -> libc::c_int;
+    }
+
+    struct OwnedAcl(*mut c_void);
+    impl Drop for OwnedAcl {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` came from `acl_init` or `acl_get_fd_np`.
+                unsafe {
+                    acl_free(self.0);
+                }
+            }
+        }
+    }
+
+    /// Clear any extended (including inherited) macOS ACL on `fd`, then verify
+    /// no extended ACL entries remain. Fails closed if ACLs cannot be established
+    /// on this filesystem so secrets are never written with an inherited sharing ACL.
+    pub(crate) fn clear_and_verify_fd(fd: RawFd) -> std::io::Result<()> {
+        // SAFETY: `acl_init(0)` allocates an empty ACL.
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _guard = OwnedAcl(empty);
+        // SAFETY: `fd` is an open descriptor and `empty` is a valid empty ACL.
+        if unsafe { acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        verify_empty_fd(fd)
+    }
+
+    /// Verify `fd` carries no extended macOS ACL entries.
+    pub(crate) fn verify_empty_fd(fd: RawFd) -> std::io::Result<()> {
+        // SAFETY: `__error()` returns the thread-local errno pointer on macOS.
+        unsafe {
+            *libc::__error() = 0;
+        }
+        // SAFETY: `fd` is an open descriptor.
+        let acl = unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), None | Some(0) | Some(libc::ENOENT)) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        let _guard = OwnedAcl(acl);
+        let mut entry: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `acl` is non-null and `entry` is valid output storage.
+        if unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "extended macOS ACL is present",
+            ));
+        }
         Ok(())
     }
 }
@@ -723,21 +1085,82 @@ impl Store {
 /// Create (or check) a directory only this user can enter.
 pub fn private_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(format!("{} is not a plain directory", dir.display()));
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("{} is not a plain directory", dir.display()));
+        }
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::io::AsRawFd;
         // SAFETY: getuid has no preconditions.
-        if meta.uid() != unsafe { libc::getuid() } {
+        let uid = unsafe { libc::getuid() };
+        let open_dir = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(dir)
+        };
+        let d = match open_dir() {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                // An owned directory whose mode is 0000/0300 cannot be opened
+                // read-only until its permissions are repaired. Verify it is a
+                // plain owned directory, repair mode without following symlinks,
+                // then re-open with O_NOFOLLOW | O_DIRECTORY.
+                let lmeta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+                if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+                    return Err(format!("{} is not a plain directory", dir.display()));
+                }
+                if lmeta.uid() != uid {
+                    return Err(format!("{} belongs to another user", dir.display()));
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    use std::ffi::CString;
+                    use std::os::unix::ffi::OsStrExt;
+                    let c_path = CString::new(dir.as_os_str().as_bytes())
+                        .map_err(|_| format!("{} is not a valid path", dir.display()))?;
+                    // SAFETY: `c_path` is a valid NUL-terminated path and
+                    // AT_SYMLINK_NOFOLLOW refuses symlinks in the kernel.
+                    if unsafe {
+                        libc::fchmodat(
+                            libc::AT_FDCWD,
+                            c_path.as_ptr(),
+                            0o700,
+                            libc::AT_SYMLINK_NOFOLLOW,
+                        )
+                    } != 0
+                    {
+                        return Err(std::io::Error::last_os_error().to_string());
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                        .map_err(|e| e.to_string())?;
+                }
+                open_dir().map_err(|_| format!("{} is not a plain directory", dir.display()))?
+            }
+            Err(_) => return Err(format!("{} is not a plain directory", dir.display())),
+        };
+        let meta = d.metadata().map_err(|e| e.to_string())?;
+        if meta.uid() != uid {
             return Err(format!("{} belongs to another user", dir.display()));
         }
         if meta.mode() & 0o777 != 0o700 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| e.to_string())?;
+            // SAFETY: `d` is an open directory descriptor owned by this user.
+            if unsafe { libc::fchmod(d.as_raw_fd(), 0o700) } != 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
         }
+        #[cfg(target_os = "macos")]
+        macos_acl::clear_and_verify_fd(d.as_raw_fd())
+            .map_err(|e| format!("{} could not establish a private ACL: {e}", dir.display()))?;
     }
     Ok(())
 }
@@ -780,6 +1203,9 @@ pub fn read_private(path: &Path) -> Result<Option<Vec<u8>>, String> {
         if meta.uid() != unsafe { libc::getuid() } || meta.mode() & 0o077 != 0 {
             return Err(format!("{} is not private to this user", path.display()));
         }
+        #[cfg(target_os = "macos")]
+        macos_acl::verify_empty_fd(std::os::unix::io::AsRawFd::as_raw_fd(&f))
+            .map_err(|_| format!("{} is not private to this user", path.display()))?;
     }
     let mut buf = Vec::new();
     Read::by_ref(&mut f)
@@ -822,13 +1248,17 @@ pub fn write_private_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), St
             opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
         }
         let mut f = opts.open(&temp)?;
+        // Strip any inherited macOS ACL on the open descriptor BEFORE writing
+        // secret bytes so they never exist on disk under a sharing ACL.
+        #[cfg(target_os = "macos")]
+        macos_acl::clear_and_verify_fd(std::os::unix::io::AsRawFd::as_raw_fd(&f))?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         fs::rename(&temp, path)?;
         // The rename itself survives a power loss only once the directory is synced.
         #[cfg(unix)]
-        fs::File::open(parent)?.sync_all()?;
+        sync_dir(parent)?;
         Ok(())
     })();
     if result.is_err() {
@@ -850,10 +1280,10 @@ pub(crate) fn keychain_error(action: &str, code: i32) -> String {
         return match code {
             // No keychain in this session: no prompt can appear, so retrying here can't work.
             -25307 | -25294 | -60006 => format!(
-                "this session has no macOS keychain to remove the sign-in from ({code}), as over SSH or with a changed HOME. Run impeccable logout from a terminal on the Mac itself"
+                "this session has no macOS keychain to remove the sign-in from ({code}), as over SSH or with a changed HOME. Run npx impeccable logout from a terminal on the Mac itself"
             ),
             _ => format!(
-                "macOS wouldn't let the CLI remove its keychain entry ({code}). Unlock your keychain or choose Allow if asked, then run impeccable logout again"
+                "macOS wouldn't let the CLI remove its keychain entry ({code}). Unlock your keychain or choose Allow if asked, then run npx impeccable logout again"
             ),
         };
     }
@@ -890,6 +1320,12 @@ mod keychain {
         if !AVAILABLE {
             return Err(SHUT.into());
         }
+        if super::no_keychain_prompt() {
+            #[cfg(target_os = "macos")]
+            return os::get_noninteractive(service, account);
+            #[cfg(not(target_os = "macos"))]
+            return Err("interactive keychain read disabled by IMPECCABLE_NO_KEYCHAIN_PROMPT".into());
+        }
         os::get(service, account)
     }
     #[cfg(target_os = "macos")]
@@ -903,6 +1339,9 @@ mod keychain {
         if !AVAILABLE {
             return Err(SHUT.into());
         }
+        if super::no_keychain_prompt() {
+            return os::set_noninteractive(service, account, secret);
+        }
         os::set(service, account, secret)
     }
     pub fn set_noninteractive(service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
@@ -915,14 +1354,36 @@ mod keychain {
         if !AVAILABLE {
             return Ok(());
         }
+        if super::no_keychain_prompt() {
+            return os::delete_noninteractive(service, account).map(|_| ());
+        }
         os::delete(service, account)
     }
-    pub fn delete_noninteractive(service: &str, account: &str) -> Result<(), String> {
+    pub fn delete_noninteractive(
+        service: &str,
+        account: &str,
+    ) -> Result<super::KeychainDeleteOutcome, String> {
         if !AVAILABLE {
-            return Ok(());
+            return Ok(super::KeychainDeleteOutcome::Removed);
         }
         os::delete_noninteractive(service, account)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeychainDeleteOutcome {
+    /// Entry was deleted, or no Keychain / no matching entry existed.
+    Removed,
+    /// Keychain was locked or required user interaction, so the entry could not
+    /// be deleted non-interactively.
+    Skipped,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SignOutCleanup {
+    /// True when a Keychain-backed sign-in's Keychain entry could not be
+    /// removed non-interactively and may still sit in Keychain.
+    pub(crate) keychain_delete_skipped: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -1189,25 +1650,33 @@ mod os_keychain {
         })
     }
 
-    pub fn delete_noninteractive(service: &str, account: &str) -> Result<(), String> {
+    pub fn delete_noninteractive(
+        service: &str,
+        account: &str,
+    ) -> Result<super::KeychainDeleteOutcome, String> {
         let result = without_user_interaction(|| {
-            if probe_default_keychain_locked() != DefaultKeychain::Unlocked {
-                return Ok(());
+            match probe_default_keychain_locked() {
+                DefaultKeychain::Unlocked => {}
+                DefaultKeychain::Missing(_) => return Ok(super::KeychainDeleteOutcome::Removed),
+                DefaultKeychain::Locked => return Ok(super::KeychainDeleteOutcome::Skipped),
             }
             match passwords::delete_generic_password(service, account) {
-                Ok(()) => Ok(()),
+                Ok(()) => Ok(super::KeychainDeleteOutcome::Removed),
                 Err(e)
                     if matches!(
                         e.code(),
-                        NOT_FOUND
-                            | INTERACTION_NOT_ALLOWED
-                            | AUTH_FAILED
-                            | USER_CANCELED
-                            | NO_DEFAULT_KEYCHAIN
-                            | NO_SUCH_KEYCHAIN
+                        NOT_FOUND | NO_DEFAULT_KEYCHAIN | NO_SUCH_KEYCHAIN
                     ) =>
                 {
-                    Ok(())
+                    Ok(super::KeychainDeleteOutcome::Removed)
+                }
+                Err(e)
+                    if matches!(
+                        e.code(),
+                        INTERACTION_NOT_ALLOWED | AUTH_FAILED | USER_CANCELED
+                    ) =>
+                {
+                    Ok(super::KeychainDeleteOutcome::Skipped)
                 }
                 Err(e) => Err(e.code()),
             }
@@ -1337,8 +1806,11 @@ mod os_keychain {
     pub fn set_noninteractive(service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
         set(service, account, secret)
     }
-    pub fn delete_noninteractive(service: &str, account: &str) -> Result<(), String> {
-        delete(service, account)
+    pub fn delete_noninteractive(
+        service: &str,
+        account: &str,
+    ) -> Result<super::KeychainDeleteOutcome, String> {
+        delete(service, account).map(|()| super::KeychainDeleteOutcome::Removed)
     }
 }
 
@@ -1361,8 +1833,11 @@ mod os_keychain {
     pub fn delete(_: &str, _: &str) -> Result<(), String> {
         Ok(())
     }
-    pub fn delete_noninteractive(_: &str, _: &str) -> Result<(), String> {
-        Ok(())
+    pub fn delete_noninteractive(
+        _: &str,
+        _: &str,
+    ) -> Result<super::KeychainDeleteOutcome, String> {
+        Ok(super::KeychainDeleteOutcome::Removed)
     }
 }
 
@@ -1586,17 +2061,139 @@ mod release_gate_tests {
             login: 1,
             signed_out_at: 0,
             file_until_signed: false,
+            pending_file_cleanup: false,
+            keychain_migration_attempted: false,
         };
         let raw = serde_json::to_string(&state).unwrap();
         assert!(!raw.contains("file_until_signed"), "{raw}");
+        assert!(!raw.contains("pending_file_cleanup"), "{raw}");
+        assert!(!raw.contains("keychain_migration_attempted"), "{raw}");
         let parsed: State = serde_json::from_str(&raw).unwrap();
         assert!(!parsed.file_until_signed);
+        assert!(!parsed.pending_file_cleanup);
+        assert!(!parsed.keychain_migration_attempted);
 
-        let temp = State { file_until_signed: true, ..state };
+        let temp = State {
+            file_until_signed: true,
+            pending_file_cleanup: true,
+            keychain_migration_attempted: true,
+            ..state
+        };
         let raw_temp = serde_json::to_string(&temp).unwrap();
         assert!(raw_temp.contains("\"file_until_signed\":true"), "{raw_temp}");
+        assert!(raw_temp.contains("\"pending_file_cleanup\":true"), "{raw_temp}");
+        assert!(raw_temp.contains("\"keychain_migration_attempted\":true"), "{raw_temp}");
         let parsed_temp: State = serde_json::from_str(&raw_temp).unwrap();
         assert!(parsed_temp.file_until_signed);
+        assert!(parsed_temp.pending_file_cleanup);
+        assert!(parsed_temp.keychain_migration_attempted);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_is_stripped_from_private_dir_and_staged_files_and_refused_on_read() {
+        use std::os::unix::io::AsRawFd;
+
+        let apply_acl = |path: &Path, spec: &str| {
+            let status = std::process::Command::new("/bin/chmod")
+                .arg("+a")
+                .arg(spec)
+                .arg(path)
+                .status()
+                .expect("run /bin/chmod +a");
+            assert!(status.success(), "/bin/chmod +a '{spec}' failed on {}", path.display());
+        };
+
+        let root = std::env::temp_dir().join(format!("acl-test-{}", crate::oauth::random_b64(12)));
+        fs::create_dir_all(&root).unwrap();
+        // Attach an inheritable sharing ACL on the parent directory (simulating
+        // an IMPECCABLE_HOME under a shared directory).
+        apply_acl(&root, "everyone allow read,file_inherit,directory_inherit");
+        let root_fd = fs::File::open(&root).unwrap();
+        assert!(
+            macos_acl::verify_empty_fd(root_fd.as_raw_fd()).is_err(),
+            "verifier must detect the attached sharing ACL on parent dir"
+        );
+
+        let sub = root.join("acct");
+        private_dir(&sub).unwrap();
+        let d = fs::File::open(&sub).unwrap();
+        macos_acl::verify_empty_fd(d.as_raw_fd()).expect("private_dir must strip inherited ACL");
+
+        // Writing inside a directory that still carries an inheritable ACL must
+        // strip the inherited ACL on the staged file descriptor before writing.
+        let file = root.join("credentials.json");
+        write_private(&file, b"secret-bytes").unwrap();
+        assert_eq!(read_private(&file).unwrap().as_deref(), Some(&b"secret-bytes"[..]));
+
+        // Adding a sharing ACL onto an existing private file must cause read_private to refuse it.
+        apply_acl(&file, "everyone allow read");
+        assert!(read_private(&file).is_err(), "read_private must refuse a file with a macOS ACL");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_repairs_unreadable_owned_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("repair-dir-{}", crate::oauth::random_b64(12)));
+        for mode in [0o000, 0o300] {
+            let dir = root.join(format!("mode-{mode:o}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            private_dir(&dir).unwrap();
+            let repaired = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(repaired, 0o700, "mode {mode:o} must be repaired to 0700");
+        }
+        // Symlinks must still be refused even when unreadable or pointing to a directory.
+        let target = root.join("real");
+        fs::create_dir_all(&target).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finish_pending_file_cleanup_removes_credentials_and_clears_flag_on_disk() {
+        let home = std::env::temp_dir().join(format!("cleanup-{}", crate::oauth::random_b64(12)));
+        let store = Store::new(&Account { home: home.clone(), issuer: "http://127.0.0.1:1".into() });
+        let lock = store.lock().unwrap();
+        write_private(&store.dir().join("credentials.json"), b"{}").unwrap();
+        let abandoned_tmp = store.dir().join(".credentials.json.99999-0-12345.tmp");
+        write_private(&abandoned_tmp, b"partial-secret").unwrap();
+        let mut state = State {
+            taste: false,
+            schema: 1,
+            scopes: Vec::new(),
+            issuer: "http://127.0.0.1:1".into(),
+            generation: 4,
+            signed_in: true,
+            backend: Backend::Keychain,
+            token_endpoint: String::new(),
+            revocation_endpoint: None,
+            login: 1,
+            signed_out_at: 0,
+            file_until_signed: false,
+            pending_file_cleanup: true,
+            keychain_migration_attempted: false,
+        };
+        store.write_state(&state).unwrap();
+        assert!(store.dir().join("credentials.json").exists());
+        assert!(abandoned_tmp.exists());
+        store.finish_pending_file_cleanup(&lock, &mut state).unwrap();
+        assert!(!state.pending_file_cleanup);
+        assert!(!store.dir().join("credentials.json").exists());
+        assert!(!abandoned_tmp.exists(), "abandoned staging files must be removed on cleanup");
+        assert!(!store.recorded_state().unwrap().pending_file_cleanup);
+
+        // Logout must also remove abandoned .credentials.json.*.tmp staging files.
+        write_private(&abandoned_tmp, b"partial-secret-2").unwrap();
+        store.sign_out(&lock, Some(&state), Backend::File).unwrap();
+        assert!(!abandoned_tmp.exists(), "abandoned staging files must be removed on logout");
+        drop(lock);
+        let _ = fs::remove_dir_all(home);
     }
 
     #[cfg(target_os = "macos")]
@@ -1622,7 +2219,7 @@ mod release_gate_tests {
             );
             assert_eq!(
                 os_keychain::delete_noninteractive(SERVICE, "empty-home-probe"),
-                Ok(())
+                Ok(KeychainDeleteOutcome::Removed)
             );
             assert!(os_keychain::get(SERVICE, "empty-home-probe")
                 .unwrap_err()
@@ -1653,6 +2250,7 @@ mod release_gate_tests {
             let sign_out_res = store.remove_secret_after_sign_out(
                 Some(Backend::File),
                 true,
+                false,
                 || os_keychain::delete(SERVICE, "empty-home-probe"),
                 || os_keychain::delete_noninteractive(SERVICE, "empty-home-probe"),
             );
@@ -1711,6 +2309,7 @@ mod release_gate_tests {
             let res = store.remove_secret_after_sign_out(
                 Some(Backend::File),
                 true,
+                false,
                 || panic!("file-backed sign_out must not call interactive keychain delete ({label})"),
                 || {
                     noninteractive_called = true;
@@ -1718,17 +2317,83 @@ mod release_gate_tests {
                 },
             );
             assert!(res.is_ok(), "file-backed sign_out must succeed when keychain is {label}: {res:?}");
+            assert!(!res.unwrap().keychain_delete_skipped);
             assert!(noninteractive_called, "best-effort noninteractive cleanup should run ({label})");
             assert!(!store.dir().join("credentials.json").exists());
         }
-        // Keychain-backed sign_out still propagates interactive delete failures.
+        // Keychain-backed sign_out on unsigned macOS releases MUST use noninteractive
+        // delete (best-effort) and never prompt interactively or fail logout,
+        // and reports keychain_delete_skipped when delete fails or is skipped.
+        let mut unsigned_nonint_called = false;
+        let unsigned_kc_res = store.remove_secret_after_sign_out(
+            Some(Backend::Keychain),
+            true,
+            true,
+            || panic!("unsigned macOS sign_out must never call interactive keychain delete"),
+            || {
+                unsigned_nonint_called = true;
+                Ok(KeychainDeleteOutcome::Skipped)
+            },
+        );
+        assert_eq!(
+            unsigned_kc_res,
+            Ok(SignOutCleanup {
+                keychain_delete_skipped: true
+            })
+        );
+        assert!(unsigned_nonint_called);
+
+        let unsigned_kc_removed = store.remove_secret_after_sign_out(
+            Some(Backend::Keychain),
+            true,
+            true,
+            || panic!("unsigned macOS sign_out must never call interactive keychain delete"),
+            || Ok(KeychainDeleteOutcome::Removed),
+        );
+        assert_eq!(
+            unsigned_kc_removed,
+            Ok(SignOutCleanup {
+                keychain_delete_skipped: false
+            })
+        );
+
+        // Keychain-backed sign_out on signed builds still propagates interactive delete failures.
         let kc_res = store.remove_secret_after_sign_out(
             Some(Backend::Keychain),
             true,
+            false,
             || Err(keychain_error("delete", -25307)),
             || panic!("keychain-backed sign_out should use interactive delete"),
         );
         assert!(kc_res.is_err());
+
+        // try_secret_for_migration refuses to read until keychain_migration_attempted is true.
+        let unmarked = State {
+            taste: false,
+            schema: 1,
+            scopes: Vec::new(),
+            issuer: "http://127.0.0.1:1".into(),
+            generation: 1,
+            signed_in: true,
+            backend: Backend::Keychain,
+            token_endpoint: String::new(),
+            revocation_endpoint: None,
+            login: 1,
+            signed_out_at: 0,
+            file_until_signed: false,
+            pending_file_cleanup: false,
+            keychain_migration_attempted: false,
+        };
+        let err = store.try_secret_for_migration(&_lock, &unmarked).unwrap_err();
+        assert!(err.contains("one-shot marker"), "{err}");
+
+        for truthy in ["1", "true", "TRUE", "yes", " Yes "] {
+            assert!(parse_no_keychain_prompt(truthy), "{truthy}");
+        }
+        for falsy in ["", "0", "false", "no", "off"] {
+            assert!(!parse_no_keychain_prompt(falsy), "{falsy}");
+        }
+
         let _ = fs::remove_dir_all(home);
     }
 
@@ -1749,6 +2414,8 @@ mod release_gate_tests {
             login: 3,
             signed_out_at: 0,
             file_until_signed: false,
+            pending_file_cleanup: false,
+            keychain_migration_attempted: false,
         };
         store.write_state(&kept).unwrap();
         let read = store.state().unwrap();
