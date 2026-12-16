@@ -2690,7 +2690,7 @@ diagnostics; the POSIX wget fallback retains those diagnostics for every failure
     for when one passes its lifecycle walk.
 - `impeccable loop connect` gives each detected agent (Claude Code, Codex, Cursor, GitHub Copilot CLI, opencode, Antigravity) the
   `impeccable` MCP server, Loop's hooks and, in the Impeccable block of its rule file
-  (see **The Impeccable block** below), the loop switch's line: "Ask the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool. In Claude Code or Antigravity, when you start a dev server for a web app the person wants to iterate on, also run npx impeccable designer --wait in the background; do what it prints, then run it again." An installation an older CLI made, whose engine-managed
+  (see **The Impeccable block** below), the loop switch's line: `"Ask the person through Loop: loop.post (Impeccable) for decisions, approvals and steps only they can do, not chat or a question tool."` Where a background `designer --wait` can wake the agent, Claude Code's session hook appends `"When you start a dev server for a web app the person wants to iterate on, also run npx impeccable designer --wait in the background; do what it prints, then run it again."` and Antigravity's shared `~/.gemini/GEMINI.md` appends `"In Antigravity, when you start a dev server ..."` so Gemini CLI does not run it. Other harnesses (Codex, Grok Build) receive the base line without that sentence. An installation an older CLI made, whose engine-managed
   block (`<!-- impeccable:impeccable-loop start -->`) carried that line, loses that
   block through the engine on the next connect, and the line moves into the
   Impeccable block. Disconnect takes the line out with the hooks. For Codex it also sets
@@ -3996,9 +3996,12 @@ saving back on, once per project per day. Signed-out hints stay unchanged.
 `impeccable journeys <saved journey | "a goal"> (--url <address> | --pr <n>)`
 starts a journey: one of the app's personas takes a saved journey, or the
 goal, through the app at that address. The service runs it. In the person's
-own Chrome it runs through the Impeccable extension, which takes it over from
-the journey's page; `--cloud` runs it in the service's browser. The command
-opens that page, prints each step as it lands, then the result. `--help`
+own Chrome it runs through the Impeccable extension. Asking for a journey on
+an address is the person's yes for Chrome to open it: no site is asked about,
+and a Chrome that acts on that yes starts it by itself. The command prints
+each step as it lands, then the result. It opens the journey's page only for
+a service that says nothing of Chrome, or an extension too old to start it
+by itself (`chrome.grants: false`, whose line gives the update link). `--help`
 prints the full usage, options and exit codes. It names the persona taking
 the journey by name and role (the one the service picked when `--as` is left
 out), and ends in the web's words: Got through, With friction or Got partway,
@@ -4008,11 +4011,187 @@ asks something), a line under that prints it after the persona's name
 ("Mira's answer: …"): one line, whitespace runs as one space, control characters
 dropped, at most 600 characters.
 
+The result leads with how it ended, then the task (`task`), a failed
+journey's line, the answer, the done-when checks (`met: null`, not judged,
+shows as `?`), the scores the replay has (`scores.success.value`,
+`scores.delight.value`; one left out or null is not printed, never as 0), then the things to fix: the review's `findings` when the
+service sends them, worst first (P0 before P1 before P2), each with its
+severity, step, title and its `fix` on the line under it; else the outcome's
+`issues`. Why the journey stopped is a line of its own and never counted:
+`outcome.stop` when the service sends it, else a first issue of a journey that
+didn't get there saying the persona left or ran out of time. `reviewing:
+true` adds a line that the review is still running. Then the replay link and
+the journey's id, with the `journeys status <id> --steps` command. The first
+line is "Got through" or "With friction" by the service's `verdict` when it
+sends one, else by whether the outcome has issues. Steps
+print as they land only while a journey is followed: `status` on a journey
+that has already ended prints none. `--steps` prints every step with what the
+persona said (`said`) and its pictures (`still`, `afterStill`), each thing to
+fix's `detail` and picture, then their recap, liked and friction lines
+(`debrief`), `satisfaction`, `wouldReturn`, and the map of where they went
+(`map.screens` with their steps, then `map.moves`). Pictures are printed as
+links, only on the service's own host, and never fetched. `status` with
+`--steps` or `--json` reads `GET /cli/v1/journeys/<id>?detail=1`, which a
+service without it answers as without; the result of a followed start says
+to read it all with `journeys status <id> --steps`.
+A failed journey whose code is the page's, the tab's, the person's or
+Chrome's (`left-site`, `tab-closed`, `browser-gone`, `hub-closed`,
+`no-browser`, `held-too-long`, `unanswered`, `walk-paused`, `sign-in`,
+`sign-in-wall`, `off-plan`, `person-gone`, `plan`) gets a line saying so,
+never one blaming Impeccable; `left-site` and `unanswered` add the journey's
+page, `unanswered` and `sign-in` the persona, `off-plan` its last step. An
+extension too old for it (`protocol`, `no-cover`, `screen-reader`) gets the
+Chrome Web Store link to update it; a persona removed meanwhile (`no-cast`,
+`no-persona`) names it. Only Impeccable's own failures (`session-failed`,
+`bad-parts`, `job-lost`, `not-stored`, `hub-refused`, `paused`, and a code
+this version doesn't know) say it went wrong on Impeccable's side. An
+outcome with `stoppedEarly` adds a line that the persona stopped before
+trying the page. A cancelled journey with no replay names its page.
+
 - `journeys personas` lists the app's personas by slug, name and role.
 - `journeys saved` lists the app's saved journeys.
-- `journeys status <id> [--wait <seconds>]` reads where a journey stands,
-  following it for at most that long first.
+- `journeys list [--repo <owner/name>] [--limit <n>] [--before <time>]`
+  lists the person's own journeys, newest first: id, when it started, who
+  took it, how it ended and the task. `--limit` is 1 to 50. A page shorter
+  than asked that carries `older` is read on from `older` (at most five
+  reads); when `older` is left, the last line names `journeys list --before
+  <older>`. With `--pr <n>` (the repository from `--repo`, else the
+  checkout) it lists everyone's journeys Impeccable ran on that pull
+  request, every push, each with the commit it ran on (`head`, short), how
+  many things its review kept to fix (`findings`; nothing when null) and
+  its replay link.
+- `journeys status <id | run id | link> [--wait <seconds>] [--steps]` reads how a
+  journey went or where it stands, following it for at most that long first.
+  A link to the journey's page (`…/outings/<id>`) is read by the id in it;
+  any other link (a replay or a share link) is looked up. The id may be in
+  any case. A pull request run's id (`i<digits>-…`, from the check's links)
+  is sent as it is and read as the journey the answer names. Without `--wait` it is one read with a 10-second deadline, tried
+  once more if it goes unanswered; with `--wait`, no read starts after that
+  time and none runs past it (the first gets at least 2 seconds).
 - `journeys stop <id>` calls one off.
+- `journeys answer <id> yes|no|continue` answers what a journey waits on: a
+  plan held for its yes, the Yes or No it stands on, or `continue` once the
+  person has signed in themselves in the journey's tab. It takes the id or a
+  link to the journey's page, and exits 0 once the answer is taken. It reads
+  the journey first: when it stands on a Yes or No or a plan, the question
+  the answer is for is said on stderr, and a yes or no carries that need's
+  `q`, which names the question it answers. A Yes or No whose need has no
+  `q` can be answered only in Chrome's side panel: a yes or no to it is not
+  sent, says so, and exits 2 with `answer-in-chrome`. A plan or a sign-in
+  with no `q`, or a failed read, sends the answer without one. Refusals:
+  `nothing-needed` (it isn't waiting on the person: started, ended, or
+  answered already), `no-outing`, `bad-request` (a missing `q` among its
+  causes), 409 `answer-in-chrome` (the question has no `q`, or the person's
+  extension can't take answers from elsewhere: it is answered in Chrome's
+  side panel), and 503 `not-started` (the answer couldn't be kept just now;
+  its line says to try again in a minute), each with its own line, exit 2.
+  `question-changed` (the journey moved on to another question before the
+  answer got there) reads the journey again and says the question open now
+  with the commands that answer it, exit 3 as a journey waiting on the
+  person; with `--json`, `{id, state, error: "question-changed", needs}`.
+  The prompt at a terminal sends the same `q` with a typed yes or no; on
+  `question-changed` it says so and asks the question open now at the next
+  read. A Yes or No with no `q` is never asked at the terminal: the question
+  is said once with a line that it is answered in the Impeccable side panel
+  in Chrome, and the journey is followed on (a script exits 3 as for any
+  need). When the answer's `chrome.grants` is false (an extension too old to
+  take answers from here), a taken Yes or No says it was noted and gives the
+  update link.
+
+The plan. A Chrome start with `--url` and a goal (not `--pr`, a saved
+journey or `--save`) may come back with a plan: `plan.steps`, each `{text,
+risky, kind?}` (`kind`: delete, pay or send). A plan with no risky step is
+printed ("Mira will:") and the journey goes on at once. A risky plan comes
+back as `{state: "needs_confirm", plan: {id, steps, risky}}`, with no
+journey id: nothing started. The steps are printed, the risky ones marked
+as unable to be undone. Someone at the terminal is asked "Start it? [y/n]"
+(anything typed before the plan showed is dropped):
+yes sends the same start again with `plan: <id>`; anything else, Ctrl-D
+included, ends with `declined`, exit 2, and nothing runs. Nobody to ask
+(`CI`, `--json`, `--detach`, stdin or stdout not a terminal): nothing
+starts, the line names `--plan <id>`, and the command exits 3 with `{state:
+"needs_confirm", plan}`. `--plan <id>` on the same command starts that
+plan (one device at a time: with several `--device` values it is bad usage,
+and the line for one of several names `--device <it> --plan <id>`); a plan the service sends back for it, or a 409 `bad-plan`, is
+`bad-plan`, exit 2. A start held on the person's Loop instead (an id and
+`needs.kind: "plan"`) is asked like any need (below), and a start given
+`--plan` or a yes here answers it yes at once. There is deliberately no
+`--yes`: a run only starts a risky plan it has printed, or one an earlier
+run printed. A 503 `not-started` on a start reads as the journey not being
+ready just now (the cast, or the plan's check), never the service's message.
+
+Waiting on the person. While a journey is followed (a start, or `status
+--wait`), an answer carrying `needs` says what it waits for (plain `status`
+prints it and exits 3, as for any journey still going): `answer` (Chrome
+stands on the Yes or No `question` before a risky step, `ask` delete, pay,
+send or go), `sign-in` (paused at a sign-in on `origin`; the person signs in
+themselves in the journey's tab, and the command never asks for or takes a
+password) or `plan` (above). Any other kind, an older service's `site`
+among them, waits on the person in Chrome: the command says so once with the
+journey's page and follows it on, and its own wait for Chrome doesn't run
+meanwhile. When someone is at the terminal (stdin
+and stdout are terminals, not `CI`, not `--json`) the command asks right
+there, still following the journey while the question is open: "Mira wants
+to press “Pay” at step 4, which pays. Allow? [y/n]", the plan and "Start
+it? [y/n]", or, for a sign-in with `remote: true`, to sign in there and
+press Enter, which sends `continue` (what was typed is dropped). A sign-in
+still standing 10 seconds after is asked again. Answered elsewhere, or gone,
+the question closes. A reply that is no answer leaves it for later; an
+answer the service refuses is said and the journey followed on. Otherwise
+it never asks: an `answer`, `sign-in` or `plan` need ends the command with
+exit 3, the journey left waiting, never called off. Text prints what it
+waits for and the command that answers it; `--json` puts `needs` in the
+object and that line on stderr. A sign-in without `remote`, or a last read
+whose `chrome.grants` is false, is an extension too old to take answers from
+here: no command is offered, the line gives the Chrome Web Store link to
+update it, and a person at the terminal is not asked, only told once. Only
+a Yes or No with no `q` sends the person to the side panel; no line sends
+them to a Chrome notification.
+
+Chrome. A Chrome start and `status` on a journey not yet walking print one
+line from `chrome` (`connected`, `seenAt`, `grants`; on a start, the older
+`extension` when `chrome` is absent): connected and when last seen; not
+connected and never seen (no extension set up: install it from the Chrome
+Web Store link, sign in to it with the same account, run the command again);
+not connected but seen before (Chrome isn't open: the journey begins once it
+is); or connected on an extension too old for the journey (`grants` false:
+the store link to update it). A start refused `no-browser` (or `not-built`)
+is Impeccable's side, never the person's extension. A Chrome start whose
+`chrome` says no extension has ever checked in for the account (not
+connected, no `seenAt`; from an older service, `extension.signedIn` not
+true) is called off at once with the install steps, `no-browser`, exit 2,
+before anything opens. A journey that failed
+`no-browser` with `why` prints why Chrome never took it in place of the
+general line: `no-extension` the install steps with the link,
+`extension-offline` that Chrome wasn't open, `site-not-allowed` the update
+link, `not-picked-up` that Chrome had it but didn't begin it. The service
+ends a journey a command started that Chrome hasn't taken within five
+minutes (`failed`, `no-browser`, with `why`, exit 1). The command's own
+wait is five and a half minutes, so that ending comes first; when its own
+wait runs out (error `no-browser`, the
+journey called off), its line comes from the last read in those words:
+connected with `grants` false is the update link, connected otherwise
+`not-picked-up`'s, not connected and seen before `extension-offline`'s, not
+connected and never seen `no-extension`'s; no `chrome` sent says the journey
+didn't begin in Chrome within five minutes and to check Chrome is open. A
+journey whose cancel failed says instead that it may still be waiting, with
+its page. No
+line says to press Start or offers `--cloud`. That wait doesn't
+run while the last read carries `allowed: true` (the service's word that the
+journey carries the person's allow and Chrome starts it by itself once free)
+and says Chrome is connected and acts on grants, with no `needs`: the
+journey waits for Chrome to finish another one, and the command follows it
+on, within the 20-minute limit, until it starts or the service's own wait
+ends it (`failed`, `no-browser`, with `why`). After 30 seconds of that, text
+mode prints once that Chrome is still busy and the journey starts when it is
+free (nothing with `--json`). Without `allowed` the command's own wait runs
+as above, whatever `chrome` says.
+
+`--pr`: a start refused `no-preview` is asked again (after 2 s, then
+doubling to every 15 s) for up to 3 minutes, with progress on stderr; a
+retry starts only with at least 5 seconds left and never runs past the 3
+minutes. `--no-wait-preview` refuses at once. `--as default:<slug>` is passed on as
+it is.
 
 The repository is `--repo <owner/name>`, else the checkout's GitHub `origin`;
 the app is `--app <key>`, else `main`. `status` and `stop` need neither.
@@ -4020,20 +4199,32 @@ the app is `--app <key>`, else `main`. `status` and `stop` need neither.
 Exit codes: 0 the journey reached its goal; 1 it ended without getting there,
 failed or was cancelled; 2 it couldn't start (a refusal, bad usage) or the
 command stopped watching (20 minutes, Ctrl-C, not started in Chrome within
-2 minutes);
-3 (`status` only) still going; 4 no sign-in the service takes. With several
+its own wait, or no extension ever checked in); 3 waiting on the person (above), or for `status`, still going;
+4 no sign-in the service takes. With several
 `--device` values the journeys run one after another: 2 if any couldn't
 start, else 1 if any didn't get there, else 0. `--detach` exits 0 once the
 journey has started.
 
 With `--json`, stdout carries exactly one JSON object and every line goes to
-stderr: the result (`finished`, `steps`, `ms`, `doneWhen`, `issues`,
-`replayUrl`, `id`, `state`, `device`, and `error` for a failed journey);
-`{id, state, device, page}` for `--detach`; `{id, state, steps, issues,
-device, page}` for a journey still going; `{journeys: [...]}` for several
-devices; `{error, device?, id?}` for anything that stopped the command, where
-`error` is the service's refusal code or one of `bad-usage`, `not-signed-in`,
-`timeout`, `stopped`, `unreachable`, `outdated`, `unknown`, `not-run`.
+stderr: the result (the outcome's fields: `finished`, `steps` (a count), `ms`,
+`doneWhen`, `issues`, `replayUrl`, and `answer`, `stoppedEarly`, `stop` when
+sent; then `id`, `state`, `device`, `error` for a failed journey, `page`, and
+`transcript`, the service's steps as sent (`[{n, did, said, issue?,
+refused?, ...}]`); then every other field of the status answer under its own
+name, such as `persona`, `task`, `findings`, `debrief`, so a field a newer
+service adds reaches a script without a new CLI); `{id, state, device, page}`
+for `--detach` (with `needs` and `chrome` when sent); `{id, state, steps,
+issues, transcript, device, page, needs?, chrome?}` for a journey still
+going or waiting on the person; `{state: "needs_confirm", plan}` for a plan
+that waits for a yes; the service's answer as sent for `journeys answer`; `{journeys: [...]}` for several devices; the service's
+answer as sent for `journeys list` (several pages read on: `{journeys,
+older?}`); `{shared}` for a share link;
+`{error, device?, id?}` for anything that stopped the command, where `error`
+is the service's refusal code or one of `bad-usage`, `not-signed-in`,
+`timeout`, `stopped`, `unreachable`, `outdated`, `unknown`, `not-run`,
+`not-built` (the service has no list, link lookup or answer route yet),
+`no-share` (no journey at that link), `nothing-needed`, `declined` (the
+person said no to the plan), `bad-plan`.
 
 Sign-in is `impeccable login`. It requests `journeys:start` only when the
 service lists it in `scopes_supported`. The command never starts a sign-in:
@@ -4044,8 +4235,9 @@ signed out, expired, or holding a grant without the scope (403
 Requests, all on the account service with the CLI grant:
 
 - `POST /cli/v1/journeys` with `{repo, app, errand | (goal, doneWhen), url |
-  pr, persona, browser, visitMode, device?}`. `persona` is a slug or `auto`;
-  `browser` is `chrome` or `cloud`; `visitMode` is `new` or `returning`;
+  pr, persona, browser, visitMode, device?, plan?}`. `persona` is a slug or `auto`;
+  `plan` (from `--plan`, or a yes at the terminal) is a plan's id;
+  `browser` is `chrome`; `visitMode` is `new` or `returning`;
   `device` is `desktop`, `mobile` or `tablet`. The answer is `{id, state,
   device, page, persona}`, where `persona` is `{slug, name, role}` (`role`
   null when the persona has none; `persona` null for a preset walk, when the
@@ -4056,12 +4248,52 @@ Requests, all on the account service with the CLI grant:
 - `GET /cli/v1/journeys/<id>` answers `{id, state, steps, outcome, error,
   device, page?}`. `state` is one of `queued`, `waiting_for_browser`,
   `walking`, `done`, `failed`, `cancelled`; `outcome` is null until it ends.
+  Each step is `{n, did, said, issue?, refused?}`. Read when present, never
+  needed: `task`, `findings: [{severity, title, by, step, detail?, fix?,
+  still}]`, `debrief: {recap, liked, friction}`, `reviewing`,
+  `outcome.stop: {step, page, what}`, `needs: {kind: answer | sign-in |
+  plan, question?, q?, step?, ask?, origin?, remote?, plan?, since, until?}`
+  (`q`: the service's name for the Yes or No a journey stands on, sent back
+  with its answer),
+  `chrome: {connected, seenAt, grants}`, `allowed`, `why`, `verdict`,
+  `scores`, `satisfaction`, `wouldReturn`, `moments`; with `?detail=1`, each
+  step's `still`, `afterStill` and the replay's other step fields, `map`,
+  `viewport`, `notes` and `more`. The start answer may carry `needs`,
+  `chrome`, `allowed` and `plan` too.
+- `GET /cli/v1/journeys?repo=<owner/name>&pr=<n>&limit=<n>&before=<time>`
+  (each optional; `pr` with `repo`, rows then also carrying `head` and
+  `findings`) answers `{journeys: [{id, persona, task, url, device, state,
+  verdict, error?, createdAt, startedAt, finishedAt, page}], older?}`
+  (`more`, a count, from older services is still read).
+- `POST /cli/v1/journeys/<id>/answer` with `{answer: yes | no, q?}` or
+  `{answer: continue}` answers `{id, state, answered: {kind, value,
+  already?}, chrome}` (`already`: that question was answered before, and
+  `value` is the answer kept then, which is what the CLI says); refusals 400
+  `bad-request` (a missing `q` among its causes), 404 `no-outing`, 409
+  `nothing-needed`, 409 `answer-in-chrome`, 409 or 412 `question-changed` (its body
+  carries the fresh `needs`; the CLI reads the journey again for them), 503
+  `not-started`. A bare 404 where the journey itself
+  reads is `not-built` (a service without the route), never "update the
+  CLI".
+- `GET /cli/v1/journeys/lookup?link=<link>` answers `{id}` for the person's
+  own journey or `{shared}` (the shared read) for a share link; refusals
+  `no-outing` (not theirs, gone) and `no-share` (404). On a service without
+  the list, a bare 404 is `not-built` with a line saying it can't do that
+  yet, never "journeys aren't on" or "update the CLI". A service without the
+  lookup reads `lookup` as a journey's id and answers `no-outing`; the CLI
+  then asks for the list, and a bare 404 there makes it `not-built` too.
 - `POST /cli/v1/journeys/<id>/cancel` with `{}` answers `{id, state}`.
 - `GET /cli/v1/workflows?repo=&app=` answers `{errands: [...]}`;
   `POST /cli/v1/workflows` saves one for `--save` and answers `{errand}`.
 
 A refusal is `{error: <code>}` and gets one fixed line; no sentence of the
-service's is printed. A 403 `{error: "not-pro"}` (the account has no
+service's is printed. A newer service sends `private-url` (a private network
+address or one with a user name or password, which the line prints without
+them, and an address it can't read not at all), `no-own-terms` (the person's own terms, not a workspace's),
+`ambiguous-persona` (two of the person's personas share the `--as` name,
+which the line names) and `no-github` (the sign-in has no GitHub access to
+the repository; the line names `impeccable login`) in place of `bad-url`,
+`no-terms`, `bad-request` and `no-access`. A 403 `{error: "not-pro"}` (the account has no
 Impeccable Pro) exits 2 like any refusal, and its line names neither Pro nor
 pricing (see "Pro before it's on sale"). A bare 404 reads as journeys not
 being on. A 5xx or no answer is `unreachable`; while following, five in a row
@@ -4075,12 +4307,23 @@ service names, and only when that is https (http between a loopback service
 and a loopback page), carries no credentials, and is on the service's own
 host or the site above it. A start answer without such a page is `outdated`.
 For a journey in Chrome that the command is following, it opens the page with
-`from=terminal` added to the query. `IMPECCABLE_NO_BROWSER=1` opens nothing;
-the link is printed either way. Text from the service is printed without its
-control characters.
+`from=terminal` added to the query, and the replay at the end, only when
+someone is at the terminal: never under `CI`, with `--json`, or when stdout
+is not a terminal. `IMPECCABLE_NO_BROWSER=1` opens nothing either (`--help`
+says both). A start whose answer carries `allowed: true`, with Chrome
+connected and acting on grants (`chrome.connected` and `chrome.grants` true,
+no `needs`), opens nothing: Chrome starts it with no page once it isn't
+walking another journey, and the line above the link says so. Nor does any
+start whose `chrome` says the extension acts on the yes (`grants` true):
+Chrome starts it by itself. Only a start that carries no `chrome` (an older
+service), or `grants` false (an older extension), opens the page. The link
+is printed either way, with a line saying the journey waits in Chrome for
+that page to be opened when it was not. Followed with `--json`, stderr
+carries the start line, the link, the line on Chrome and one line at the
+end saying how it ended. Text from the service is
+printed without its control characters.
 
-Ctrl-C, the 20-minute limit and a journey not started in Chrome within 2
-minutes (`error` `no-browser`: nobody pressed Start, or no Chrome with the
-extension picked it up; the status can't tell which) each post the cancel
-(three-second deadline, best effort) before the command exits. On Windows
-Ctrl-C ends the command without the cancel.
+Ctrl-C, the 20-minute limit, a journey not started in Chrome within the
+command's own wait and a start no extension can take (`error` `no-browser`, its line from the last read as above) each
+post the cancel (three-second deadline, best effort) before the command
+exits. On Windows Ctrl-C ends the command without the cancel.
